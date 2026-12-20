@@ -14,7 +14,7 @@ from pathlib import Path
 import yt_dlp
 from aiohttp import web
 from PIL import Image
-from pyrogram import Client, enums, filters
+from pyrogram import Client, enums, filters, idle
 from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -52,7 +52,14 @@ TARGET_HEIGHTS = (360, 480, 720, 1080, 1440, 2160)
 # In-memory cache: token -> {"url", "title", "duration", "thumbnail", "uploader", "owner_id", "created_at"}
 PENDING_JOBS: dict[str, dict] = {}
 WAITING_COOKIES: set[int] = set()
-JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+JOB_SEMAPHORE: asyncio.Semaphore | None = None
+
+# Ensure an event loop exists before Pyrogram Client initialization on Python 3.11+
+try:
+    _loop = asyncio.get_event_loop()
+except RuntimeError:
+    _loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(_loop)
 
 app = Client(
     "yt4k_bot",
@@ -504,6 +511,9 @@ async def handle_callback(client: Client, query):
     await query.answer("Queued!")
 
     status_msg = query.message
+    global JOB_SEMAPHORE
+    if JOB_SEMAPHORE is None:
+        JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
     if JOB_SEMAPHORE.locked():
         await safe_edit(status_msg, "🕒 <b>Waiting in queue…</b> Another heavy download is running.")
 
@@ -633,6 +643,14 @@ async def health(request):
 
 
 async def main():
+    global JOB_SEMAPHORE
+    JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+
+    log.info("Starting Pyrogram bot client…")
+    await app.start()
+    me = await app.get_me()
+    log.info("YouTube 4K Bot (@%s) started and listening for updates.", me.username)
+
     webapp = web.Application()
     webapp.router.add_get("/", health)
     webapp.router.add_get("/health", health)
@@ -641,16 +659,12 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     log.info("Health server listening on port %s", PORT)
 
-    await app.start()
-    me = await app.get_me()
-    log.info("YouTube 4K Bot (@%s) started.", me.username)
-
     try:
-        await asyncio.Event().wait()
+        await idle()
     finally:
         await app.stop()
         await runner.cleanup()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    _loop.run_until_complete(main())
