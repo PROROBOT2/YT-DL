@@ -1,0 +1,5 @@
+pyrogram==2.0.106
+TgCrypto==1.2.5
+yt-dlp
+aiohttp==3.11.11
+Pillow==11.1.0
