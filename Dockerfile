@@ -1,5 +1,8 @@
 FROM python:3.11-slim
 
+# Deno: yt-dlp ko YouTube JS challenges solve karne ke liye chahiye
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=7860 \
