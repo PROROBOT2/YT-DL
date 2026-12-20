@@ -156,9 +156,17 @@ def estimate_size_for_height(formats: list[dict], height: int) -> int | None:
 
 def extract_video_info(url: str) -> dict:
     opts = base_ydl_opts()
+    # Info fetch me format select mat karao: warna "Requested format is not available" aata hai
+    opts["format"] = "bv*+ba/b"
+    opts["ignore_no_formats_error"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     formats = info.get("formats") or []
+    if not any((f.get("vcodec") or "none") != "none" or (f.get("acodec") or "none") != "none" for f in formats):
+        raise RuntimeError(
+            "No downloadable formats returned by YouTube (JS runtime/cookies/IP issue). "
+            "Make sure Deno + yt-dlp[default] are installed and cookies are fresh."
+        )
     available_heights = sorted(
         {
             f["height"]
@@ -319,7 +327,7 @@ def run_ytdlp_download(url: str, mode: str, out_dir: Path, progress_state: dict)
     opts["progress_hooks"] = [hook]
 
     if mode == "mp3":
-        opts["format"] = "bestaudio/best"
+        opts["format"] = "ba/b"
         opts["postprocessors"] = [
             {
                 "key": "FFmpegExtractAudio",
@@ -329,7 +337,7 @@ def run_ytdlp_download(url: str, mode: str, out_dir: Path, progress_state: dict)
         ]
     else:
         height = int(mode)
-        opts["format"] = f"bestvideo[height<={height}]+bestaudio/best[height<={height}]/best"
+        opts["format"] = f"bv*[height<={height}]+ba/b[height<={height}]/bv*+ba/b"
         opts["merge_output_format"] = "mp4"
 
     with yt_dlp.YoutubeDL(opts) as ydl:
