@@ -14,9 +14,11 @@ import subprocess
 import threading
 import time
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+import aiohttp
 import yt_dlp
 from aiohttp import web
 from PIL import Image
@@ -24,6 +26,11 @@ from pyrogram import Client, enums, filters, idle
 from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from yt_dlp.utils import DownloadCancelled
+
+try:
+    from yt_dlp.version import __version__ as YTDLP_VERSION
+except Exception:  # noqa: BLE001
+    YTDLP_VERSION = "unknown"
 
 # ───────────────────────── Configuration ─────────────────────────
 
@@ -36,9 +43,18 @@ CONCURRENT_FRAGMENTS = max(1, int(os.getenv("CONCURRENT_FRAGMENTS") or 4))
 UPLOAD_STREAMS = max(1, int(os.getenv("UPLOAD_STREAMS") or 4))
 TMP_ROOT = Path(os.getenv("TMP_DIR") or "/tmp/ytdl")
 COOKIES_PATH = Path(os.getenv("COOKIES_PATH") or str(TMP_ROOT / "cookies.txt"))
-CACHE_PATH = TMP_ROOT / "file_cache.json"
+STATE_PATH = TMP_ROOT / "state.json"
 MAX_PART_BYTES = 1_900_000_000  # ~1.90 GB safe cap (below Telegram 2 GB limit)
 COOKIE_WARN_DAYS = 14
+HISTORY_MAX = 8
+MAX_LINKS = 3
+INFO_TTL = 600
+CACHE_MAX = 300
+
+QUALITY_CHOICES = ("ask", "360", "480", "720", "1080", "1440", "2160", "mp3")
+DEFAULT_QUALITY = (os.getenv("DEFAULT_QUALITY") or "ask").strip().lower()
+if DEFAULT_QUALITY not in QUALITY_CHOICES:
+    DEFAULT_QUALITY = "ask"
 
 
 def _id_set(name: str) -> set[int]:
@@ -61,7 +77,6 @@ API_ID = int(API_ID_RAW)
 TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 # Optional: persistent cookies via env (Render wipes /tmp on every restart/redeploy).
-# Put base64 of your cookies.txt in COOKIES_B64.
 _b64 = os.getenv("COOKIES_B64", "").strip()
 if _b64 and not COOKIES_PATH.exists():
     try:
@@ -74,6 +89,7 @@ YT_URL_RE = re.compile(
     r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?[^\s]*v=|shorts/|live/|embed/)|youtu\.be/)[A-Za-z0-9_-]{6,}[^\s]*",
     re.I,
 )
+YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/)([A-Za-z0-9_-]{11})")
 TARGET_HEIGHTS = (360, 480, 720, 1080, 1440, 2160)
 QUALITY_STYLE = {
     360: ("📱", "360p"),
@@ -89,6 +105,9 @@ RUNNING: dict[str, dict] = {}
 WAITING_COOKIES: set[int] = set()
 LAST_ALERT: dict[str, float] = {}
 FILE_CACHE: dict[str, list[dict]] = {}
+HISTORY: dict[str, list[dict]] = {}
+SETTINGS: dict[str, dict] = {}
+INFO_CACHE: dict[str, tuple[float, dict]] = {}
 STATS = {"started": time.time(), "jobs": 0, "ok": 0, "failed": 0, "cancelled": 0, "bytes": 0, "cache_hits": 0}
 JOB_SEMAPHORE: asyncio.Semaphore | None = None
 
@@ -118,6 +137,17 @@ class JobCancelled(DownloadCancelled):
 
 class StorageLow(Exception):
     pass
+
+
+@dataclass
+class MsgRef:
+    chat_id: int
+    message_id: int
+    is_photo: bool = False
+
+
+def ref_of(msg: Message) -> MsgRef:
+    return MsgRef(msg.chat.id, msg.id, bool(getattr(msg, "photo", None)))
 
 
 # ───────────────────────── Helpers ─────────────────────────
@@ -205,6 +235,11 @@ def cookies_age_days() -> float | None:
     return (time.time() - COOKIES_PATH.stat().st_mtime) / 86400
 
 
+def parse_video_id(url: str) -> str:
+    m = YT_ID_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
 def short_side(f: dict) -> int:
     w = f.get("width") or 0
     h = f.get("height") or 0
@@ -223,6 +258,10 @@ def bucket_for(side: int) -> int | None:
 
 def quality_label(h: int) -> str:
     return QUALITY_STYLE.get(h, ("🎞", f"{h}p"))[1]
+
+
+def mode_label(mode: str) -> str:
+    return "MP3 192k" if mode == "mp3" else quality_label(int(mode))
 
 
 # ───────────────────────── Errors & alerts ─────────────────────────
@@ -276,35 +315,70 @@ COOKIE_ALERT_TEXT = (
 )
 
 
-# ───────────────────────── File-id cache ─────────────────────────
+# ───────────────────────── State (cache / history / settings) ─────────────────────────
 
 
-def cache_load():
+def state_load():
     try:
-        if CACHE_PATH.exists():
-            FILE_CACHE.update(json.loads(CACHE_PATH.read_text()))
+        if STATE_PATH.exists():
+            data = json.loads(STATE_PATH.read_text())
+            FILE_CACHE.update(data.get("cache", {}))
+            HISTORY.update(data.get("history", {}))
+            SETTINGS.update(data.get("settings", {}))
     except Exception as exc:  # noqa: BLE001
-        log.warning("Cache load failed: %s", exc)
+        log.warning("State load failed: %s", exc)
 
 
-def cache_save():
+def state_save():
     try:
-        CACHE_PATH.write_text(json.dumps(FILE_CACHE))
+        STATE_PATH.write_text(json.dumps({"cache": FILE_CACHE, "history": HISTORY, "settings": SETTINGS}))
     except Exception as exc:  # noqa: BLE001
-        log.warning("Cache save failed: %s", exc)
+        log.warning("State save failed: %s", exc)
 
 
 def cache_key(vid: str, mode: str) -> str:
     return f"{vid}|{mode}"
 
 
+def cache_put(vid: str, mode: str, items: list[dict]):
+    key = cache_key(vid, mode)
+    FILE_CACHE.pop(key, None)
+    FILE_CACHE[key] = items
+    while len(FILE_CACHE) > CACHE_MAX:
+        FILE_CACHE.pop(next(iter(FILE_CACHE)), None)
+
+
+def history_add(uid: int, job: dict, mode: str):
+    if not job.get("vid"):
+        return
+    items = [h for h in HISTORY.get(str(uid), []) if not (h["vid"] == job["vid"] and h["mode"] == mode)]
+    items.insert(0, {"vid": job["vid"], "mode": mode, "title": job["title"][:60], "label": mode_label(mode)})
+    HISTORY[str(uid)] = items[:HISTORY_MAX]
+
+
+def user_quality(uid: int) -> str:
+    return (SETTINGS.get(str(uid)) or {}).get("quality") or DEFAULT_QUALITY
+
+
+def pick_auto_mode(pref: str, heights: list[int]) -> str | None:
+    if pref == "mp3":
+        return "mp3"
+    if pref.isdigit():
+        p = int(pref)
+        lower = [h for h in heights if h <= p]
+        return str(max(lower)) if lower else str(min(heights))
+    return None
+
+
+def cleanup_tmp():
+    for p in TMP_ROOT.glob("job_*"):
+        shutil.rmtree(p, ignore_errors=True)
+    for pat in ("card_*.jpg", "cover_*.jpg"):
+        for p in TMP_ROOT.glob(pat):
+            p.unlink(missing_ok=True)
+
+
 # ───────────────────────── Media helpers ─────────────────────────
-
-
-def sanitize_filename(name: str, limit: int = 80) -> str:
-    clean = re.sub(r'[\\/*?:"<>|\r\n]+', " ", name or "video").strip()
-    clean = re.sub(r"\s{2,}", " ", clean)
-    return (clean[:limit].strip() or "video")
 
 
 def base_ydl_opts(fallback: bool = False) -> dict:
@@ -366,7 +440,10 @@ def _extract_once(url: str, fallback: bool) -> dict:
     if not heights:
         heights = [720]
     size_map = {h: estimate_size_for_bucket(formats, h) for h in heights}
-    portrait = sum(1 for f in video_fmts if (f.get("width") or 0) < (f.get("height") or 0)) > len(video_fmts) / 2 if video_fmts else False
+    portrait = (
+        sum(1 for f in video_fmts if (f.get("width") or 0) < (f.get("height") or 0)) > len(video_fmts) / 2
+        if video_fmts else False
+    )
     return {
         "id": info.get("id") or "",
         "title": info.get("title") or "YouTube Video",
@@ -391,6 +468,18 @@ def extract_video_info(url: str) -> dict:
         return _extract_once(url, True)
 
 
+async def get_info(url: str) -> dict:
+    key = parse_video_id(url) or url
+    hit = INFO_CACHE.get(key)
+    if hit and time.time() - hit[0] < INFO_TTL:
+        return hit[1]
+    info = await asyncio.to_thread(extract_video_info, url)
+    INFO_CACHE[key] = (time.time(), info)
+    while len(INFO_CACHE) > 60:
+        INFO_CACHE.pop(next(iter(INFO_CACHE)), None)
+    return info
+
+
 def _fetch_image(urls: list, dest: Path, max_side: int, quality: int) -> str | None:
     for u in urls:
         if not u:
@@ -403,8 +492,8 @@ def _fetch_image(urls: list, dest: Path, max_side: int, quality: int) -> str | N
                 img = img.convert("RGB")
                 if img.width < 300 and u != urls[-1]:
                     continue
-                img.thumbnail((max_side, max_side))
-                img.save(dest, "JPEG", quality=quality)
+                img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                img.save(dest, "JPEG", quality=quality, optimize=True, subsampling=0)
             return str(dest)
         except Exception:  # noqa: BLE001
             continue
@@ -420,12 +509,17 @@ def thumb_candidates(vid: str, info_thumb: str | None) -> list:
 
 
 def build_card_image(vid: str, info_thumb: str | None, dest: Path) -> str | None:
-    return _fetch_image(thumb_candidates(vid, info_thumb), dest, 1280, 88)
+    return _fetch_image(thumb_candidates(vid, info_thumb), dest, 1280, 90)
+
+
+def build_cover(vid: str, info_thumb: str | None, dest: Path) -> str | None:
+    """Full-size HD cover shown on the video before it is played (Telegram `cover`)."""
+    return _fetch_image(thumb_candidates(vid, info_thumb), dest, 1280, 92)
 
 
 def download_thumbnail(vid: str, info_thumb: str | None, dest_dir: Path) -> str | None:
-    # Telegram video/audio thumb: JPEG, max 320px, small size
-    return _fetch_image(thumb_candidates(vid, info_thumb), dest_dir / "thumb.jpg", 320, 82)
+    # Telegram's classic thumb is capped at 320px / 200 KB, so keep it sharp inside that limit
+    return _fetch_image(thumb_candidates(vid, info_thumb), dest_dir / "thumb.jpg", 320, 95)
 
 
 def probe_duration(file_path: Path) -> float:
@@ -502,12 +596,84 @@ def split_video_playable(file_path: Path, out_dir: Path, max_bytes: int = MAX_PA
     return final_parts
 
 
-async def safe_edit(msg: Message, text: str, reply_markup=None):
+# ───────────────────────── Bot API (colored buttons + HD cover) ─────────────────────────
+# Pyrogram 2.0.106 can't set button colors or video covers, so those calls go through the HTTP Bot API.
+# style: "success" = green, "danger" = red. No Telegram Premium needed.
+
+_http: aiohttp.ClientSession | None = None
+
+
+async def bot_api(method: str, data: dict | None = None, files: dict | None = None) -> dict:
+    global _http
+    if _http is None or _http.closed:
+        _http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    if files:
+        form = aiohttp.FormData()
+        for k, v in (data or {}).items():
+            form.add_field(k, v if isinstance(v, str) else json.dumps(v))
+        for name, path in files.items():
+            form.add_field(name, Path(path).read_bytes(), filename=f"{name}.jpg", content_type="image/jpeg")
+        async with _http.post(url, data=form) as r:
+            return await r.json()
+    async with _http.post(url, json=data or {}) as r:
+        return await r.json()
+
+
+def btn(text: str, cb: str, style: str | None = None) -> dict:
+    b = {"text": text, "callback_data": cb}
+    if style:
+        b["style"] = style
+    return b
+
+
+def to_pyro_markup(markup: dict) -> InlineKeyboardMarkup:
+    """Plain (uncolored) fallback if the Bot API call ever fails."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(b["text"], callback_data=b["callback_data"]) for b in row] for row in markup["inline_keyboard"]]
+    )
+
+
+async def styled_edit(ref: MsgRef, text: str, markup: dict) -> bool:
+    payload = {
+        "chat_id": ref.chat_id,
+        "message_id": ref.message_id,
+        "parse_mode": "HTML",
+        "reply_markup": markup,
+        ("caption" if ref.is_photo else "text"): text,
+    }
+    method = "editMessageCaption" if ref.is_photo else "editMessageText"
+    res = await bot_api(method, payload)
+    if res.get("ok"):
+        return True
+    if "not modified" in (res.get("description") or "").lower():
+        return True
+    if res.get("error_code") == 429:
+        await asyncio.sleep(int((res.get("parameters") or {}).get("retry_after", 3)))
+        return bool((await bot_api(method, payload)).get("ok"))
+    log.warning("Styled edit failed: %s", res.get("description"))
+    return False
+
+
+async def safe_edit(msg, text: str, reply_markup=None):
+    ref = msg if isinstance(msg, MsgRef) else ref_of(msg)
+    if isinstance(reply_markup, dict):
+        try:
+            if await styled_edit(ref, text, reply_markup):
+                return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Styled edit error: %s", exc)
+        reply_markup = to_pyro_markup(reply_markup)
+
     async def _do():
-        if getattr(msg, "photo", None):
-            await msg.edit_caption(text, parse_mode=enums.ParseMode.HTML, reply_markup=reply_markup)
+        if ref.is_photo:
+            await app.edit_message_caption(
+                ref.chat_id, ref.message_id, text, parse_mode=enums.ParseMode.HTML, reply_markup=reply_markup
+            )
         else:
-            await msg.edit_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=reply_markup)
+            await app.edit_message_text(
+                ref.chat_id, ref.message_id, text, parse_mode=enums.ParseMode.HTML, reply_markup=reply_markup
+            )
 
     try:
         await _do()
@@ -523,16 +689,72 @@ async def safe_edit(msg: Message, text: str, reply_markup=None):
         pass
 
 
+async def delete_ref(ref: MsgRef):
+    try:
+        await app.delete_messages(ref.chat_id, ref.message_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def apply_cover(chat_id: int, message_id: int, fid: str, caption: str, cover_path: str, w: int, h: int, dur: int) -> bool:
+    """Swap in the HD cover on an already-sent video (same file, no re-upload)."""
+    media = {
+        "type": "video",
+        "media": fid,
+        "cover": "attach://cover",
+        "caption": caption,
+        "parse_mode": "HTML",
+        "supports_streaming": True,
+    }
+    if w and h:
+        media.update(width=w, height=h)
+    if dur:
+        media["duration"] = dur
+    res = await bot_api(
+        "editMessageMedia",
+        {"chat_id": chat_id, "message_id": message_id, "media": media},
+        files={"cover": cover_path},
+    )
+    if not res.get("ok"):
+        log.warning("Cover apply failed: %s", res.get("description"))
+    return bool(res.get("ok"))
+
+
+async def bot_send_video(chat_id: int, fid: str, caption: str, cover_path: str) -> bool:
+    res = await bot_api(
+        "sendVideo",
+        {"chat_id": chat_id, "video": fid, "caption": caption, "parse_mode": "HTML", "supports_streaming": True, "cover": "attach://cover"},
+        files={"cover": cover_path},
+    )
+    if not res.get("ok"):
+        log.warning("Bot API sendVideo failed: %s", res.get("description"))
+    return bool(res.get("ok"))
+
+
+async def with_retry(factory, tries: int = 2):
+    for i in range(tries):
+        try:
+            return await factory()
+        except FloodWait as e:
+            if i == tries - 1:
+                raise
+            await asyncio.sleep(e.value + 1)
+        except Exception:  # noqa: BLE001
+            if i == tries - 1:
+                raise
+            await asyncio.sleep(3)
+
+
 # ───────────────────────── UI builders ─────────────────────────
 
 
-def make_quality_keyboard(token: str, heights: list[int], size_map: dict, duration: int) -> InlineKeyboardMarkup:
+def make_quality_keyboard(token: str, heights: list[int], size_map: dict, duration: int) -> dict:
     rows, row = [], []
     for h in heights:
         emoji, tag = QUALITY_STYLE.get(h, ("🎞", f"{h}p"))
         sz = size_map.get(h)
         label = f"{emoji} {tag}" + (f" · {format_bytes(sz)}" if sz else "")
-        row.append(InlineKeyboardButton(label, callback_data=f"dl|{token}|{h}"))
+        row.append(btn(label, f"dl|{token}|{h}", "success"))  # 🟢 green
         if len(row) == 2:
             rows.append(row)
             row = []
@@ -540,21 +762,53 @@ def make_quality_keyboard(token: str, heights: list[int], size_map: dict, durati
         rows.append(row)
     mp3_size = int(duration * 192_000 / 8) if duration else 0
     rows.append([
-        InlineKeyboardButton("🎵 MP3 · " + (f"~{format_bytes(mp3_size)}" if mp3_size else "192k"), callback_data=f"dl|{token}|mp3"),
-        InlineKeyboardButton("✖ Cancel", callback_data=f"cancel|{token}"),
+        btn("🎵 MP3 · " + (f"~{format_bytes(mp3_size)}" if mp3_size else "192k"), f"dl|{token}|mp3", "success"),  # 🟢 green
+        btn("✖ Cancel", f"cancel|{token}", "danger"),  # 🔴 red
     ])
-    return InlineKeyboardMarkup(rows)
+    return {"inline_keyboard": rows}
 
 
-def card_caption(info: dict) -> str:
+def settings_markup(uid: int) -> dict:
+    cur = user_quality(uid)
+    opts = [
+        ("ask", "❓ Ask every time"), ("360", "📱 360p"), ("480", "📺 480p"), ("720", "🎞 720p HD"),
+        ("1080", "🔥 1080p FHD"), ("1440", "✨ 2K QHD"), ("2160", "💎 4K UHD"), ("mp3", "🎵 MP3"),
+    ]
+    rows, row = [], []
+    for val, label in opts:
+        selected = val == cur
+        row.append(btn(("✅ " if selected else "") + label, f"set|{val}", "success" if selected else None))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return {"inline_keyboard": rows}
+
+
+def settings_text(uid: int) -> str:
+    cur = user_quality(uid)
+    names = {"ask": "Ask every time", "mp3": "MP3 192k"}
+    shown = names.get(cur) or quality_label(int(cur))
+    return (
+        "⚙️ <b>Settings</b>\n"
+        "━━━━━━━━━━━━━━━━\n"
+        "🎯 <b>Default quality</b>\n"
+        "Pick one and links download automatically, no tapping needed.\n"
+        "If a video doesn't have that quality, the closest lower one is used.\n\n"
+        f"Current: <b>{shown}</b>"
+    )
+
+
+def card_caption(info: dict, footer: str | None = None) -> str:
     title = esc(info["title"][:180])
+    tail = footer or "📥 <b>Choose your quality</b>\n<i>Sizes shown are estimates.</i>"
     return (
         f"🎬 <b>{title}</b>\n\n"
         f"👤 <b>{esc(info['uploader'])}</b>\n"
         f"⏱ <b>{format_duration(info['duration'])}</b>   ·   👁 <b>{compact_num(info.get('views'))}</b>   ·   📅 <b>{format_upload_date(info.get('upload_date'))}</b>\n"
         "━━━━━━━━━━━━━━━━\n"
-        "📥 <b>Choose your quality</b>\n"
-        "<i>Sizes shown are estimates.</i>"
+        f"{tail}"
     )
 
 
@@ -571,6 +825,29 @@ def final_caption(job: dict, label: str, size: int, duration: int, part: int = 1
         "━━━━━━━━━━━━━━━━\n"
         f"{meta}"
     )
+
+
+def make_upload_progress(ref: MsgRef, label: str, icon: str = "⬆️"):
+    st = {"t0": time.time(), "last": 0.0}
+
+    async def cb(cur, tot):
+        now = time.time()
+        if now - st["last"] < 4.0 and cur != tot:
+            return
+        st["last"] = now
+        pct = (cur / tot * 100.0) if tot else 0.0
+        elapsed = max(0.001, now - st["t0"])
+        spd = cur / elapsed
+        eta = ((tot - cur) / spd) if spd > 0 and tot else 0
+        await safe_edit(
+            ref,
+            f"{icon} <b>Uploading {label}</b>  ·  {pct:.1f}%\n"
+            f"<code>{progress_bar(pct)}</code>\n"
+            f"📦 {format_bytes(cur)} / {format_bytes(tot)}\n"
+            f"🚀 {format_bytes(spd)}/s   ·   ⏳ ETA {format_duration(eta)}",
+        )
+
+    return cb
 
 
 # ───────────────────────── Download ─────────────────────────
@@ -625,7 +902,7 @@ def _download_once(url: str, mode: str, out_dir: Path, state: dict, cancel: thre
 
     files = [
         p for p in out_dir.iterdir()
-        if p.is_file() and p.name not in ("thumb_raw", "thumb.jpg") and not p.name.endswith((".part", ".ytdl"))
+        if p.is_file() and p.name not in ("thumb_raw", "thumb.jpg", "cover.jpg") and not p.name.endswith((".part", ".ytdl"))
     ]
     if not files:
         raise RuntimeError("Download finished but no output file was found.")
@@ -643,7 +920,7 @@ def run_ytdlp_download(url: str, mode: str, out_dir: Path, state: dict, cancel: 
         return _download_once(url, mode, out_dir, state, cancel, portrait, True)
 
 
-async def progress_updater(status_msg: Message, state: dict, stop_event: asyncio.Event, title: str, label: str, stop_kb):
+async def progress_updater(ref: MsgRef, state: dict, stop_event: asyncio.Event, title: str, label: str, stop_kb):
     short_title = esc(title[:50])
     last_text = ""
     while not stop_event.is_set():
@@ -671,7 +948,7 @@ async def progress_updater(status_msg: Message, state: dict, stop_event: asyncio
 
         if text and text != last_text:
             last_text = text
-            await safe_edit(status_msg, text, markup)
+            await safe_edit(ref, text, markup)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=4.0)
         except asyncio.TimeoutError:
@@ -682,13 +959,14 @@ async def progress_updater(status_msg: Message, state: dict, stop_event: asyncio
 
 HELP_TEXT = (
     "📖 <b>How to use</b>\n\n"
-    "1️⃣ Send any YouTube video / Shorts link\n"
-    "2️⃣ Pick a quality (sizes shown) or 🎵 MP3\n"
+    "1️⃣ Send one or more YouTube / Shorts links\n"
+    "2️⃣ Tap a quality (sizes shown) or 🎵 MP3\n"
     "3️⃣ Get the file right here in chat\n\n"
     "✨ <b>Features</b>\n"
-    "• 360p → 4K UHD, MP3 192 kbps\n"
+    "• 360p → 4K UHD, MP3 192 kbps, HD video previews\n"
+    "• /settings: set a default quality, links then download automatically\n"
+    "• /history: your last downloads, resend instantly ⚡\n"
     "• Files over 1.9 GB auto-split into playable parts\n"
-    "• ⚡ Instant re-delivery of videos you've fetched before\n"
     "• ✖ Cancel any running download"
 )
 
@@ -709,7 +987,8 @@ async def start_cmd(client: Client, message: Message):
         "🎬 <b>YouTube Downloader — Premium</b>\n"
         "Send me any YouTube or Shorts link and I'll fetch it in\n"
         "<b>360p · 480p · 720p · 1080p · 2K · 4K</b> or <b>MP3</b>.\n\n"
-        "📎 Just paste a link to begin."
+        "📎 Paste a link to begin.\n"
+        "⚙️ /settings · 🕘 /history · 📖 /help"
         f"{extra}",
         parse_mode=enums.ParseMode.HTML,
         disable_web_page_preview=True,
@@ -721,6 +1000,40 @@ async def help_cmd(client: Client, message: Message):
     if not is_allowed(message.from_user.id):
         return
     await message.reply_text(HELP_TEXT, parse_mode=enums.ParseMode.HTML)
+
+
+@app.on_message(filters.command("settings") & filters.private)
+async def settings_cmd(client: Client, message: Message):
+    if not is_allowed(message.from_user.id):
+        return
+    uid = message.from_user.id
+    res = await bot_api(
+        "sendMessage",
+        {"chat_id": message.chat.id, "text": settings_text(uid), "parse_mode": "HTML", "reply_markup": settings_markup(uid)},
+    )
+    if not res.get("ok"):
+        await message.reply_text(
+            settings_text(uid), parse_mode=enums.ParseMode.HTML, reply_markup=to_pyro_markup(settings_markup(uid))
+        )
+
+
+@app.on_message(filters.command("history") & filters.private)
+async def history_cmd(client: Client, message: Message):
+    if not is_allowed(message.from_user.id):
+        return
+    uid = message.from_user.id
+    items = [h for h in HISTORY.get(str(uid), []) if cache_key(h["vid"], h["mode"]) in FILE_CACHE]
+    if not items:
+        return await message.reply_text("📭 <b>No recent downloads yet.</b>\nSend a link to get started.", parse_mode=enums.ParseMode.HTML)
+    rows = []
+    for h in items:
+        icon = "🎵" if h["mode"] == "mp3" else "🎬"
+        rows.append([btn(f"{icon} {h['title'][:30]} · {h['label']}", f"hs|{h['vid']}|{h['mode']}", "success")])
+    markup = {"inline_keyboard": rows}
+    text = "🕘 <b>Recent downloads</b>\nTap one to get it again instantly ⚡"
+    res = await bot_api("sendMessage", {"chat_id": message.chat.id, "text": text, "parse_mode": "HTML", "reply_markup": markup})
+    if not res.get("ok"):
+        await message.reply_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=to_pyro_markup(markup))
 
 
 @app.on_message(filters.command("stats") & filters.private)
@@ -738,7 +1051,8 @@ async def stats_cmd(client: Client, message: Message):
         f"📤 Sent: <b>{format_bytes(STATS['bytes'])}</b>\n"
         f"💽 Disk free: <b>{format_bytes(disk_free())}</b>\n"
         f"🧵 Active jobs: <b>{len(RUNNING)}</b> / {MAX_CONCURRENT_JOBS}\n"
-        f"🍪 Cookies: <b>{cookie_line}</b>",
+        f"🍪 Cookies: <b>{cookie_line}</b>\n"
+        f"🧩 yt-dlp: <b>{esc(YTDLP_VERSION)}</b>",
         parse_mode=enums.ParseMode.HTML,
     )
 
@@ -796,73 +1110,134 @@ async def cookies_upload(client: Client, message: Message):
     )
 
 
-@app.on_message(
-    filters.text & filters.private & ~filters.command(["start", "help", "stats", "setcookies", "clearcookies"])
-)
-async def handle_link(client: Client, message: Message):
-    if not is_allowed(message.from_user.id):
-        return await message.reply_text("🔒 This is a private bot.")
-    match = YT_URL_RE.search(message.text or "")
-    if not match:
-        return await message.reply_text("🔗 Please send a valid YouTube video or Shorts link.")
-
-    url = match.group(0)
-    status = await message.reply_text("🔎 <b>Fetching video info…</b>", parse_mode=enums.ParseMode.HTML)
-    try:
-        info = await asyncio.to_thread(extract_video_info, url)
-    except Exception as exc:  # noqa: BLE001
-        err = str(exc)
-        log.warning("Info extraction failed: %s", err)
-        msg, needs_cookies = friendly_error(err)
-        tail = ""
-        if needs_cookies:
-            tail = "\n<i>Admin has been notified.</i>" if not is_admin(message.from_user.id) else "\n<i>Use /setcookies to upload fresh cookies.</i>"
-            await alert_admins(COOKIE_ALERT_TEXT, "cookies")
-        if msg.startswith("⚠️"):
-            tail += f"\n<code>{esc(err[:200])}</code>"
-        return await safe_edit(status, f"❌ <b>Couldn't read this video</b>\n{msg}{tail}")
-
-    prune_pending_jobs()
-    token = secrets.token_urlsafe(6)
-    PENDING_JOBS[token] = {
-        "url": url,
-        "vid": info["id"],
-        "title": info["title"],
-        "uploader": info["uploader"],
-        "duration": info["duration"],
-        "thumbnail": info["thumbnail"],
-        "size_map": info["size_map"],
-        "portrait": info["portrait"],
-        "owner_id": message.from_user.id,
-        "created_at": time.time(),
-    }
-
-    kb = make_quality_keyboard(token, info["heights"], info["size_map"], info["duration"])
-    caption = card_caption(info)
-    card_path = TMP_ROOT / f"card_{token}.jpg"
-    img = await asyncio.to_thread(build_card_image, info["id"], info["thumbnail"], card_path)
-    try:
-        if img:
-            await message.reply_photo(photo=img, caption=caption, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+async def send_card(message: Message, status: Message, caption: str, kb: dict, img: str | None) -> MsgRef:
+    """Send the thumbnail card (colored buttons via Bot API) and return a reference to it."""
+    chat_id = message.chat.id
+    if img:
+        try:
+            res = await bot_api(
+                "sendPhoto",
+                {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML", "reply_markup": kb},
+                files={"photo": img},
+            )
+            if res.get("ok"):
+                try:
+                    await status.delete()
+                except Exception:  # noqa: BLE001
+                    pass
+                return MsgRef(chat_id, res["result"]["message_id"], True)
+            log.warning("Styled sendPhoto failed: %s", res.get("description"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Styled sendPhoto error: %s", exc)
+        try:
+            m = await message.reply_photo(
+                photo=img, caption=caption, parse_mode=enums.ParseMode.HTML, reply_markup=to_pyro_markup(kb)
+            )
             try:
                 await status.delete()
             except Exception:  # noqa: BLE001
                 pass
-        else:
-            await safe_edit(status, caption, reply_markup=kb)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Card photo failed, falling back to text: %s", exc)
-        await safe_edit(status, caption, reply_markup=kb)
+            return ref_of(m)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Card photo failed, falling back to text: %s", exc)
+    await safe_edit(status, caption, reply_markup=kb)
+    return ref_of(status)
+
+
+async def process_link(client: Client, message: Message, url: str):
+    uid = message.from_user.id
+    status = await message.reply_text("🔎 <b>Fetching video info…</b>", parse_mode=enums.ParseMode.HTML)
+    card_path = TMP_ROOT / f"card_{secrets.token_hex(4)}.jpg"
+    vid_guess = parse_video_id(url)
+    # Fetch the thumbnail while yt-dlp reads the video info, so the card appears sooner
+    img_task = asyncio.create_task(asyncio.to_thread(build_card_image, vid_guess, None, card_path)) if vid_guess else None
+    try:
+        try:
+            info = await get_info(url)
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)
+            log.warning("Info extraction failed: %s", err)
+            msg, needs_cookies = friendly_error(err)
+            tail = ""
+            if needs_cookies:
+                tail = "\n<i>Admin has been notified.</i>" if not is_admin(uid) else "\n<i>Use /setcookies to upload fresh cookies.</i>"
+                await alert_admins(COOKIE_ALERT_TEXT, "cookies")
+            if msg.startswith("⚠️"):
+                tail += f"\n<code>{esc(err[:200])}</code>"
+            if img_task:
+                await asyncio.gather(img_task, return_exceptions=True)
+            return await safe_edit(status, f"❌ <b>Couldn't read this video</b>\n{msg}{tail}")
+
+        img = None
+        if img_task:
+            try:
+                img = await img_task
+            except Exception:  # noqa: BLE001
+                img = None
+        if not img:
+            img = await asyncio.to_thread(build_card_image, info["id"], info["thumbnail"], card_path)
+
+        prune_pending_jobs()
+        token = secrets.token_urlsafe(6)
+        job = {
+            "url": url,
+            "vid": info["id"],
+            "title": info["title"],
+            "uploader": info["uploader"],
+            "duration": info["duration"],
+            "thumbnail": info["thumbnail"],
+            "size_map": info["size_map"],
+            "portrait": info["portrait"],
+            "owner_id": uid,
+            "created_at": time.time(),
+        }
+
+        auto_mode = pick_auto_mode(user_quality(uid), info["heights"])
+        if auto_mode:
+            footer = f"⚡ <b>Auto-download</b> · {mode_label(auto_mode)}\n<i>Change anytime in /settings</i>"
+            stop_kb = {"inline_keyboard": [[btn("✖ Cancel", f"stop|{token}", "danger")]]}
+            ref = await send_card(message, status, card_caption(info, footer), stop_kb, img)
+            return await run_job(client, uid, ref, token, job, auto_mode)
+
+        PENDING_JOBS[token] = job
+        kb = make_quality_keyboard(token, info["heights"], info["size_map"], info["duration"])
+        await send_card(message, status, card_caption(info), kb, img)
     finally:
         card_path.unlink(missing_ok=True)
 
 
-async def send_cached(client: Client, chat_id: int, entry: list[dict]) -> bool:
+@app.on_message(
+    filters.text & filters.private
+    & ~filters.command(["start", "help", "stats", "settings", "history", "setcookies", "clearcookies"])
+)
+async def handle_link(client: Client, message: Message):
+    if not is_allowed(message.from_user.id):
+        return await message.reply_text("🔒 This is a private bot.")
+    urls: list[str] = []
+    for m in YT_URL_RE.finditer(message.text or ""):
+        if m.group(0) not in urls:
+            urls.append(m.group(0))
+    if not urls:
+        return await message.reply_text("🔗 Please send a valid YouTube video or Shorts link.")
+    if len(urls) > MAX_LINKS:
+        await message.reply_text(f"📎 Taking the first {MAX_LINKS} links from your message.")
+        urls = urls[:MAX_LINKS]
+    await asyncio.gather(*(process_link(client, message, u) for u in urls))
+
+
+async def send_cached(client: Client, chat_id: int, entry: list[dict], vid: str) -> bool:
+    cover = None
+    if vid and any(it["kind"] == "video" for it in entry):
+        cover = await asyncio.to_thread(build_cover, vid, None, TMP_ROOT / f"cover_{secrets.token_hex(4)}.jpg")
     try:
         for it in entry:
             if it["kind"] == "audio":
                 await client.send_audio(chat_id, it["fid"], caption=it["caption"], parse_mode=enums.ParseMode.HTML)
-            else:
+                continue
+            ok = False
+            if cover:
+                ok = await bot_send_video(chat_id, it["fid"], it["caption"], cover)
+            if not ok:
                 await client.send_video(
                     chat_id, it["fid"], caption=it["caption"], supports_streaming=True, parse_mode=enums.ParseMode.HTML
                 )
@@ -870,19 +1245,46 @@ async def send_cached(client: Client, chat_id: int, entry: list[dict]) -> bool:
     except Exception as exc:  # noqa: BLE001
         log.warning("Cached send failed, will re-download: %s", exc)
         return False
+    finally:
+        if cover:
+            Path(cover).unlink(missing_ok=True)
 
 
-@app.on_callback_query(filters.regex(r"^(?:dl|cancel|stop)\|"))
+@app.on_callback_query(filters.regex(r"^(?:dl|cancel|stop|set|hs)\|"))
 async def handle_callback(client: Client, query):
     parts = query.data.split("|")
-    action, token = parts[0], parts[1]
+    action = parts[0]
+    uid = query.from_user.id
 
-    if not is_allowed(query.from_user.id):
+    if not is_allowed(uid):
         return await query.answer("Private bot.", show_alert=True)
+
+    if action == "set":
+        val = parts[1]
+        if val not in QUALITY_CHOICES:
+            return await query.answer("Unknown option.")
+        SETTINGS[str(uid)] = {"quality": val}
+        state_save()
+        await query.answer("Saved ✅")
+        return await safe_edit(query.message, settings_text(uid), settings_markup(uid))
+
+    if action == "hs":
+        vid, mode = parts[1], parts[2]
+        entry = FILE_CACHE.get(cache_key(vid, mode))
+        if not entry:
+            return await query.answer("This item expired. Send the link again.", show_alert=True)
+        await query.answer("⚡ Sending…")
+        if await send_cached(client, uid, entry, vid):
+            STATS["cache_hits"] += 1
+        else:
+            await client.send_message(uid, "⚠️ Couldn't resend that one. Please send the link again.")
+        return
+
+    token = parts[1]
 
     if action == "stop":
         run = RUNNING.get(token)
-        if not run or run["owner"] != query.from_user.id:
+        if not run or run["owner"] != uid:
             return await query.answer("Nothing to cancel.")
         run["cancel"].set()
         return await query.answer("Cancelling…")
@@ -899,61 +1301,56 @@ async def handle_callback(client: Client, query):
     job = PENDING_JOBS.get(token)
     if not job:
         return await query.answer("This request expired. Send the link again.", show_alert=True)
-    if job["owner_id"] != query.from_user.id:
+    if job["owner_id"] != uid:
         return await query.answer("This request belongs to another user.", show_alert=True)
 
     mode = parts[2]
     PENDING_JOBS.pop(token, None)
     await query.answer("Queued ✅")
-    await run_job(client, query, token, job, mode)
+    await run_job(client, uid, ref_of(query.message), token, job, mode)
 
 
-async def run_job(client: Client, query, token: str, job: dict, mode: str):
+async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, mode: str):
     global JOB_SEMAPHORE
-    uid = query.from_user.id
-    status_msg = query.message
     is_mp3 = mode == "mp3"
-    label = "MP3 192k" if is_mp3 else quality_label(int(mode))
+    label = mode_label(mode)
     cancel = threading.Event()
     RUNNING[token] = {"cancel": cancel, "owner": uid}
-    stop_kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖ Cancel", callback_data=f"stop|{token}")]])
+    stop_kb = {"inline_keyboard": [[btn("✖ Cancel", f"stop|{token}", "danger")]]}
     STATS["jobs"] += 1
 
     # ⚡ Instant delivery if this exact video+quality was sent before
     ck = cache_key(job["vid"], mode)
     if job["vid"] and ck in FILE_CACHE:
-        await safe_edit(status_msg, "⚡ <b>Instant delivery</b>\nYou've fetched this before — sending from cache…")
-        if await send_cached(client, uid, FILE_CACHE[ck]):
+        await safe_edit(ref, "⚡ <b>Instant delivery</b>\nYou've fetched this before. Sending from cache…")
+        if await send_cached(client, uid, FILE_CACHE[ck], job["vid"]):
             STATS["cache_hits"] += 1
             STATS["ok"] += 1
+            history_add(uid, job, mode)
+            state_save()
             RUNNING.pop(token, None)
-            try:
-                await status_msg.delete()
-            except Exception:  # noqa: BLE001
-                pass
+            await delete_ref(ref)
             return
         FILE_CACHE.pop(ck, None)
-        cache_save()
+        state_save()
 
     if JOB_SEMAPHORE is None:
         JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
     try:
         if JOB_SEMAPHORE.locked():
-            await safe_edit(status_msg, "🕒 <b>In queue…</b>\nAnother download is running. Yours starts next.", stop_kb)
+            await safe_edit(ref, "🕒 <b>In queue…</b>\nAnother download is running. Yours starts next.", stop_kb)
 
         async with JOB_SEMAPHORE:
             if cancel.is_set():
                 STATS["cancelled"] += 1
-                return await safe_edit(status_msg, "🛑 <b>Cancelled.</b>")
+                return await safe_edit(ref, "🛑 <b>Cancelled.</b>")
 
             task_dir = TMP_ROOT / f"job_{secrets.token_hex(4)}"
             task_dir.mkdir(parents=True, exist_ok=True)
             state = {"phase": "starting", "pct": 0.0}
             stop_event = asyncio.Event()
-            updater = asyncio.create_task(
-                progress_updater(status_msg, state, stop_event, job["title"], label, stop_kb)
-            )
+            updater = asyncio.create_task(progress_updater(ref, state, stop_event, job["title"], label, stop_kb))
 
             try:
                 est = None if is_mp3 else job["size_map"].get(int(mode))
@@ -962,10 +1359,18 @@ async def run_job(client: Client, query, token: str, job: dict, mode: str):
                 if free < need:
                     raise StorageLow(f"needs ~{format_bytes(need)}, free {format_bytes(free)}")
 
-                out_file = await asyncio.to_thread(
-                    run_ytdlp_download, job["url"], mode, task_dir, state, cancel, job["portrait"]
+                # Download the file while the thumbnails are prepared in parallel
+                dl_task = asyncio.create_task(
+                    asyncio.to_thread(run_ytdlp_download, job["url"], mode, task_dir, state, cancel, job["portrait"])
                 )
-                thumb_path = await asyncio.to_thread(download_thumbnail, job["vid"], job.get("thumbnail"), task_dir)
+                thumb_task = asyncio.create_task(asyncio.to_thread(download_thumbnail, job["vid"], job.get("thumbnail"), task_dir))
+                cover_task = (
+                    None if is_mp3
+                    else asyncio.create_task(asyncio.to_thread(build_cover, job["vid"], job.get("thumbnail"), task_dir / "cover.jpg"))
+                )
+                out_file = await dl_task
+                thumb_path = await thumb_task
+                cover_path = await cover_task if cover_task else None
 
                 cache_items: list[dict] = []
 
@@ -974,22 +1379,9 @@ async def run_job(client: Client, query, token: str, job: dict, mode: str):
                     await updater
                     size = out_file.stat().st_size
                     caption = final_caption(job, label, size, job["duration"], audio=True)
-                    await safe_edit(status_msg, f"⬆️ <b>Uploading MP3…</b>\n🎵 <i>{esc(job['title'][:50])}</i>")
-                    last_up = [0.0]
-
-                    async def up_progress(cur, tot):
-                        now_t = time.time()
-                        if now_t - last_up[0] >= 4.0 or cur == tot:
-                            last_up[0] = now_t
-                            pct = (cur / tot * 100.0) if tot else 0.0
-                            await safe_edit(
-                                status_msg,
-                                f"⬆️ <b>Uploading MP3</b>  ·  {pct:.1f}%\n"
-                                f"<code>{progress_bar(pct)}</code>\n"
-                                f"📦 {format_bytes(cur)} / {format_bytes(tot)}",
-                            )
-
-                    sent = await client.send_audio(
+                    await safe_edit(ref, f"⬆️ <b>Uploading MP3…</b>\n🎵 <i>{esc(job['title'][:50])}</i>")
+                    progress_cb = make_upload_progress(ref, "MP3", "🎵")
+                    sent = await with_retry(lambda: client.send_audio(
                         chat_id=uid,
                         audio=str(out_file),
                         title=job["title"],
@@ -998,8 +1390,8 @@ async def run_job(client: Client, query, token: str, job: dict, mode: str):
                         thumb=thumb_path,
                         caption=caption,
                         parse_mode=enums.ParseMode.HTML,
-                        progress=up_progress,
-                    )
+                        progress=progress_cb,
+                    ))
                     STATS["bytes"] += size
                     if sent and sent.audio:
                         cache_items.append({"kind": "audio", "fid": sent.audio.file_id, "caption": caption})
@@ -1023,26 +1415,11 @@ async def run_job(client: Client, query, token: str, job: dict, mode: str):
                         part_dur = int(probe_duration(part)) or (job["duration"] if total_parts == 1 else 0)
                         width, height = probe_dims(part)
                         size = part.stat().st_size
-                        last_up = [0.0]
-
-                        async def up_progress(cur, tot, _lbl=part_label):
-                            now_t = time.time()
-                            if now_t - last_up[0] >= 4.0 or cur == tot:
-                                last_up[0] = now_t
-                                pct = (cur / tot * 100.0) if tot else 0.0
-                                await safe_edit(
-                                    status_msg,
-                                    f"⬆️ <b>Uploading {_lbl}</b>  ·  {pct:.1f}%\n"
-                                    f"<code>{progress_bar(pct)}</code>\n"
-                                    f"📦 {format_bytes(cur)} / {format_bytes(tot)}",
-                                )
-
-                        await safe_edit(
-                            status_msg,
-                            f"⬆️ <b>Uploading {part_label}…</b>\n🎬 <i>{esc(job['title'][:50])}</i>",
-                        )
                         caption = final_caption(job, label, size, part_dur, idx, total_parts)
-                        sent = await client.send_video(
+                        progress_cb = make_upload_progress(ref, part_label)
+
+                        await safe_edit(ref, f"⬆️ <b>Uploading {part_label}…</b>\n🎬 <i>{esc(job['title'][:50])}</i>")
+                        sent = await with_retry(lambda: client.send_video(
                             chat_id=uid,
                             video=str(part),
                             caption=caption,
@@ -1052,19 +1429,27 @@ async def run_job(client: Client, query, token: str, job: dict, mode: str):
                             thumb=thumb_path,
                             supports_streaming=True,
                             parse_mode=enums.ParseMode.HTML,
-                            progress=up_progress,
-                        )
+                            progress=progress_cb,
+                        ))
                         STATS["bytes"] += size
                         if sent and sent.video:
-                            cache_items.append({"kind": "video", "fid": sent.video.file_id, "caption": caption})
+                            fid = sent.video.file_id
+                            cache_items.append({"kind": "video", "fid": fid, "caption": caption})
+                            # 🖼 Swap in the HD cover so the preview is sharp (the classic thumb is capped at 320px)
+                            if cover_path:
+                                try:
+                                    await apply_cover(uid, sent.id, fid, caption, cover_path, width, height, part_dur)
+                                except Exception as exc:  # noqa: BLE001
+                                    log.warning("HD cover skipped: %s", exc)
                         part.unlink(missing_ok=True)
 
                 if job["vid"] and cache_items:
-                    FILE_CACHE[ck] = cache_items
-                    cache_save()
+                    cache_put(job["vid"], mode, cache_items)
+                history_add(uid, job, mode)
+                state_save()
 
                 STATS["ok"] += 1
-                await status_msg.delete()
+                await delete_ref(ref)
 
             except Exception as exc:  # noqa: BLE001
                 stop_event.set()
@@ -1074,7 +1459,7 @@ async def run_job(client: Client, query, token: str, job: dict, mode: str):
                     pass
                 if cancel.is_set():
                     STATS["cancelled"] += 1
-                    await safe_edit(status_msg, "🛑 <b>Cancelled.</b>\nSend the link again anytime.")
+                    await safe_edit(ref, "🛑 <b>Cancelled.</b>\nSend the link again anytime.")
                     return
                 STATS["failed"] += 1
                 log.exception("Download/upload job failed")
@@ -1089,7 +1474,7 @@ async def run_job(client: Client, query, token: str, job: dict, mode: str):
                     await alert_admins(COOKIE_ALERT_TEXT, "cookies")
                 if msg.startswith("⚠️"):
                     tail += f"\n<code>{esc(err[:200])}</code>"
-                await safe_edit(status_msg, f"❌ <b>Download failed</b>\n{msg}{tail}")
+                await safe_edit(ref, f"❌ <b>Download failed</b>\n{msg}{tail}")
             finally:
                 stop_event.set()
                 shutil.rmtree(task_dir, ignore_errors=True)
@@ -1122,18 +1507,20 @@ async def health(request):
         "active_jobs": len(RUNNING),
         "disk_free_mb": int(disk_free() / 1024 / 1024),
         "cookies": cookies_ok(),
+        "yt_dlp": YTDLP_VERSION,
     })
 
 
 async def main():
     global JOB_SEMAPHORE
     JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
-    cache_load()
+    cleanup_tmp()
+    state_load()
 
     log.info("Starting Pyrogram bot client…")
     await app.start()
     me = await app.get_me()
-    log.info("YouTube 4K Bot (@%s) started and listening for updates.", me.username)
+    log.info("YouTube 4K Bot (@%s) started and listening for updates. yt-dlp %s", me.username, YTDLP_VERSION)
     if not ADMINS:
         log.warning("ADMIN_IDS is empty: cookie alerts, /stats and /setcookies are disabled.")
 
@@ -1141,6 +1528,8 @@ async def main():
         await app.set_bot_commands([
             BotCommand("start", "Start the bot"),
             BotCommand("help", "How to use"),
+            BotCommand("settings", "Default quality & auto-download"),
+            BotCommand("history", "Recent downloads"),
             BotCommand("stats", "Bot stats (admin)"),
             BotCommand("setcookies", "Upload YouTube cookies (admin)"),
         ])
@@ -1167,6 +1556,8 @@ async def main():
         await idle()
     finally:
         watcher.cancel()
+        if _http and not _http.closed:
+            await _http.close()
         await app.stop()
         await runner.cleanup()
 
