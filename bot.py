@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
@@ -44,7 +45,9 @@ UPLOAD_STREAMS = max(1, int(os.getenv("UPLOAD_STREAMS") or 4))
 TMP_ROOT = Path(os.getenv("TMP_DIR") or "/tmp/ytdl")
 COOKIES_PATH = Path(os.getenv("COOKIES_PATH") or str(TMP_ROOT / "cookies.txt"))
 STATE_PATH = TMP_ROOT / "state.json"
-MAX_PART_BYTES = 1_900_000_000  # ~1.90 GB safe cap (below Telegram 2 GB limit)
+# Max size of one Telegram file. Default ~1.9 GB (below Telegram's 2 GB limit).
+# For testing the split feature on small videos, set MAX_PART_MB=150 in the environment.
+MAX_PART_BYTES = int(max(20.0, min(float(os.getenv("MAX_PART_MB") or 1900), 1950.0)) * 1_000_000)
 COOKIE_WARN_DAYS = 14
 HISTORY_MAX = 8
 MAX_LINKS = 3
@@ -103,6 +106,7 @@ QUALITY_STYLE = {
 PENDING_JOBS: dict[str, dict] = {}
 RUNNING: dict[str, dict] = {}
 WAITING_COOKIES: set[int] = set()
+CANCELLED: set[str] = set()
 LAST_ALERT: dict[str, float] = {}
 FILE_CACHE: dict[str, list[dict]] = {}
 HISTORY: dict[str, list[dict]] = {}
@@ -466,6 +470,40 @@ def extract_video_info(url: str) -> dict:
             raise
         log.warning("Info extraction failed, retrying with fallback client: %s", exc)
         return _extract_once(url, True)
+
+
+def fetch_preview(url: str, vid: str, dest: str) -> dict | None:
+    """Very fast title/channel/thumbnail via YouTube oEmbed, so a card can show up in ~1s."""
+    try:
+        req = urllib.request.Request(
+            "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe=""),
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    img = _fetch_image(thumb_candidates(vid, meta.get("thumbnail_url")), Path(dest), 1280, 90)
+    return {"title": meta.get("title"), "author": meta.get("author_name"), "img": img}
+
+
+def preview_caption(pv: dict) -> str:
+    return (
+        f"🎬 <b>{esc((pv.get('title') or 'YouTube Video')[:180])}</b>\n\n"
+        f"👤 <b>{esc(pv.get('author') or 'YouTube')}</b>\n"
+        "━━━━━━━━━━━━━━━━\n"
+        "⏳ <b>Loading qualities…</b>\n<i>Almost ready</i>"
+    )
+
+
+def warmup_ytdlp():
+    """Run one throwaway extraction at boot so the first real link isn't slow (JS solver + caches get warm)."""
+    t0 = time.time()
+    try:
+        _extract_once("https://www.youtube.com/watch?v=jNQXAC9IWQ4", False)
+        log.info("yt-dlp warm-up done in %.1fs", time.time() - t0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("yt-dlp warm-up skipped: %s", str(exc)[:120])
 
 
 async def get_info(url: str) -> dict:
@@ -1146,14 +1184,24 @@ async def send_card(message: Message, status: Message, caption: str, kb: dict, i
 
 async def process_link(client: Client, message: Message, url: str):
     uid = message.from_user.id
+    token = secrets.token_urlsafe(6)
     status = await message.reply_text("🔎 <b>Fetching video info…</b>", parse_mode=enums.ParseMode.HTML)
     card_path = TMP_ROOT / f"card_{secrets.token_hex(4)}.jpg"
     vid_guess = parse_video_id(url)
-    # Fetch the thumbnail while yt-dlp reads the video info, so the card appears sooner
-    img_task = asyncio.create_task(asyncio.to_thread(build_card_image, vid_guess, None, card_path)) if vid_guess else None
+    # Two things run at once: the slow yt-dlp lookup, and a fast preview (title + HD thumbnail)
+    info_task = asyncio.create_task(get_info(url))
+    prev_task = asyncio.create_task(asyncio.to_thread(fetch_preview, url, vid_guess, str(card_path)))
+    ref: MsgRef | None = None
     try:
+        await asyncio.wait({info_task, prev_task}, return_when=asyncio.FIRST_COMPLETED)
+        if not info_task.done() and prev_task.done() and not prev_task.cancelled() and prev_task.exception() is None:
+            pv = prev_task.result()
+            if pv and pv.get("img"):
+                loading_kb = {"inline_keyboard": [[btn("✖ Cancel", f"cancel|{token}", "danger")]]}
+                ref = await send_card(message, status, preview_caption(pv), loading_kb, pv["img"])
+
         try:
-            info = await get_info(url)
+            info = await info_task
         except Exception as exc:  # noqa: BLE001
             err = str(exc)
             log.warning("Info extraction failed: %s", err)
@@ -1164,21 +1212,27 @@ async def process_link(client: Client, message: Message, url: str):
                 await alert_admins(COOKIE_ALERT_TEXT, "cookies")
             if msg.startswith("⚠️"):
                 tail += f"\n<code>{esc(err[:200])}</code>"
-            if img_task:
-                await asyncio.gather(img_task, return_exceptions=True)
-            return await safe_edit(status, f"❌ <b>Couldn't read this video</b>\n{msg}{tail}")
+            await asyncio.gather(prev_task, return_exceptions=True)
+            return await safe_edit(ref or status, f"❌ <b>Couldn't read this video</b>\n{msg}{tail}")
 
         img = None
-        if img_task:
-            try:
-                img = await img_task
-            except Exception:  # noqa: BLE001
-                img = None
-        if not img:
-            img = await asyncio.to_thread(build_card_image, info["id"], info["thumbnail"], card_path)
+        if ref is None:
+            pvr = (await asyncio.gather(prev_task, return_exceptions=True))[0]
+            if isinstance(pvr, dict):
+                img = pvr.get("img")
+            if not img:
+                img = await asyncio.to_thread(build_card_image, info["id"], info["thumbnail"], card_path)
+
+        if token in CANCELLED:  # user pressed Cancel while qualities were loading
+            CANCELLED.discard(token)
+            if ref is None:
+                try:
+                    await status.delete()
+                except Exception:  # noqa: BLE001
+                    pass
+            return
 
         prune_pending_jobs()
-        token = secrets.token_urlsafe(6)
         job = {
             "url": url,
             "vid": info["id"],
@@ -1196,12 +1250,19 @@ async def process_link(client: Client, message: Message, url: str):
         if auto_mode:
             footer = f"⚡ <b>Auto-download</b> · {mode_label(auto_mode)}\n<i>Change anytime in /settings</i>"
             stop_kb = {"inline_keyboard": [[btn("✖ Cancel", f"stop|{token}", "danger")]]}
-            ref = await send_card(message, status, card_caption(info, footer), stop_kb, img)
+            caption = card_caption(info, footer)
+            if ref:
+                await safe_edit(ref, caption, stop_kb)
+            else:
+                ref = await send_card(message, status, caption, stop_kb, img)
             return await run_job(client, uid, ref, token, job, auto_mode)
 
         PENDING_JOBS[token] = job
         kb = make_quality_keyboard(token, info["heights"], info["size_map"], info["duration"])
-        await send_card(message, status, card_caption(info), kb, img)
+        if ref:
+            await safe_edit(ref, card_caption(info), kb)
+        else:
+            await send_card(message, status, card_caption(info), kb, img)
     finally:
         card_path.unlink(missing_ok=True)
 
@@ -1291,6 +1352,9 @@ async def handle_callback(client: Client, query):
 
     if action == "cancel":
         PENDING_JOBS.pop(token, None)
+        CANCELLED.add(token)
+        if len(CANCELLED) > 200:
+            CANCELLED.clear()
         await query.answer("Cancelled.")
         try:
             await query.message.delete()
@@ -1551,6 +1615,7 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     log.info("Health server listening on port %s", PORT)
 
+    asyncio.create_task(asyncio.to_thread(warmup_ytdlp))
     watcher = asyncio.create_task(cookie_watcher())
     try:
         await idle()
