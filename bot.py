@@ -64,7 +64,23 @@ def _id_set(name: str) -> set[int]:
     return {int(x) for x in re.split(r"[\s,]+", os.getenv(name, "").strip()) if x.isdigit()}
 
 
+def _chat_id(name: str) -> int | None:
+    try:
+        return int(os.getenv(name, "").strip())
+    except ValueError:
+        return None
+
+
+DUMP_CHANNEL = _chat_id("DUMP_CHANNEL_ID")  # every finished video/MP3 is copied here automatically
+LOG_CHANNEL = _chat_id("LOG_CHANNEL_ID")  # job results, errors and alerts are posted here
+USE_ARIA2 = os.getenv("USE_ARIA2", "").strip().lower() in ("1", "true", "yes")
 ADMINS = _id_set("ADMIN_IDS")
+PREMIUM_ENV = _id_set("PREMIUM_IDS")  # permanent premium users (extra ones can be added with /premium)
+FREE_MAX_HEIGHT = int(os.getenv("FREE_MAX_HEIGHT") or 720)  # free users: up to this quality
+TITLE_PREFIX = os.getenv("TITLE_PREFIX", "").strip()  # text placed before the title on every file
+_sl = os.getenv("SUPPORT_LINK", "").strip()
+SUPPORT_LINK = ("https://t.me/" + _sl.lstrip("@")) if _sl and not _sl.startswith("http") else _sl
+BOT_USERNAME = ""
 ALLOWED = _id_set("ALLOWED_USERS")  # optional: if set, only these (+ admins) can use the bot
 
 logging.basicConfig(
@@ -97,16 +113,19 @@ TARGET_HEIGHTS = (360, 480, 720, 1080, 1440, 2160)
 QUALITY_STYLE = {
     360: ("📱", "360p"),
     480: ("📺", "480p"),
-    720: ("🎞", "720p HD"),
-    1080: ("🔥", "1080p FHD"),
-    1440: ("✨", "2K QHD"),
+    720: ("🖥", "720p HD"),
+    1080: ("⭐", "1080p FHD"),
+    1440: ("🔷", "2K QHD"),
     2160: ("💎", "4K UHD"),
 }
+LOCK_TEXT = "🔒 Premium only. 1080p and above need Premium. Contact the admin to unlock."
+DIV = "━━━━━━━━━━━━━━━━"
 
 PENDING_JOBS: dict[str, dict] = {}
 RUNNING: dict[str, dict] = {}
 WAITING_COOKIES: set[int] = set()
 CANCELLED: set[str] = set()
+PREMIUM: set[int] = set()
 LAST_ALERT: dict[str, float] = {}
 FILE_CACHE: dict[str, list[dict]] = {}
 HISTORY: dict[str, list[dict]] = {}
@@ -165,6 +184,20 @@ def is_allowed(user_id: int | None) -> bool:
     if not ALLOWED:
         return True
     return bool(user_id and (user_id in ALLOWED or user_id in ADMINS))
+
+
+def is_premium(user_id: int | None) -> bool:
+    return bool(user_id and (is_admin(user_id) or user_id in PREMIUM or user_id in PREMIUM_ENV))
+
+
+def max_height_for(user_id: int | None) -> int:
+    return 10**6 if is_premium(user_id) else FREE_MAX_HEIGHT
+
+
+def plan_label(user_id: int | None) -> str:
+    if is_premium(user_id):
+        return "💎 <b>Premium</b>  ·  360p → 4K + MP3"
+    return f"🆓 <b>Free</b>  ·  360p → {FREE_MAX_HEIGHT}p + MP3"
 
 
 def esc(text: str) -> str:
@@ -304,6 +337,7 @@ async def alert_admins(text: str, key: str, cooldown: int = 1800):
     if now - LAST_ALERT.get(key, 0) < cooldown:
         return
     LAST_ALERT[key] = now
+    await log_event(text)
     for uid in ADMINS:
         try:
             await app.send_message(uid, text, parse_mode=enums.ParseMode.HTML)
@@ -329,13 +363,16 @@ def state_load():
             FILE_CACHE.update(data.get("cache", {}))
             HISTORY.update(data.get("history", {}))
             SETTINGS.update(data.get("settings", {}))
+            PREMIUM.update(int(x) for x in data.get("premium", []))
     except Exception as exc:  # noqa: BLE001
         log.warning("State load failed: %s", exc)
 
 
 def state_save():
     try:
-        STATE_PATH.write_text(json.dumps({"cache": FILE_CACHE, "history": HISTORY, "settings": SETTINGS}))
+        STATE_PATH.write_text(json.dumps({
+            "cache": FILE_CACHE, "history": HISTORY, "settings": SETTINGS, "premium": sorted(PREMIUM),
+        }))
     except Exception as exc:  # noqa: BLE001
         log.warning("State save failed: %s", exc)
 
@@ -665,11 +702,20 @@ def btn(text: str, cb: str, style: str | None = None) -> dict:
     return b
 
 
+def url_btn(text: str, url: str) -> dict:
+    return {"text": text, "url": url}
+
+
 def to_pyro_markup(markup: dict) -> InlineKeyboardMarkup:
     """Plain (uncolored) fallback if the Bot API call ever fails."""
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton(b["text"], callback_data=b["callback_data"]) for b in row] for row in markup["inline_keyboard"]]
-    )
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(b["text"], url=b["url"]) if "url" in b
+            else InlineKeyboardButton(b["text"], callback_data=b["callback_data"])
+            for b in row
+        ]
+        for row in markup["inline_keyboard"]
+    ])
 
 
 async def styled_edit(ref: MsgRef, text: str, markup: dict) -> bool:
@@ -769,6 +815,56 @@ async def bot_send_video(chat_id: int, fid: str, caption: str, cover_path: str) 
     return bool(res.get("ok"))
 
 
+async def log_event(text: str):
+    """Post a line to the log channel (via Bot API, so it works for private channels too)."""
+    if not LOG_CHANNEL:
+        return
+    try:
+        res = await bot_api(
+            "sendMessage",
+            {"chat_id": LOG_CHANNEL, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True},
+        )
+        if not res.get("ok"):
+            log.warning("Log channel post failed: %s", res.get("description"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Log channel error: %s", exc)
+
+
+async def dump_copy(from_chat: int, message_id: int):
+    """Copy a message we just sent into the dump channel (no 'forwarded from' tag)."""
+    if not DUMP_CHANNEL:
+        return
+    try:
+        res = await bot_api(
+            "copyMessage", {"chat_id": DUMP_CHANNEL, "from_chat_id": from_chat, "message_id": message_id}
+        )
+        if not res.get("ok"):
+            log.warning("Dump copy failed: %s", res.get("description"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Dump copy error: %s", exc)
+
+
+async def check_channels(bot_id: int) -> list[str]:
+    lines = []
+    for name, cid in (("Dump channel", DUMP_CHANNEL), ("Log channel", LOG_CHANNEL)):
+        if not cid:
+            lines.append(f"{name}: off")
+            continue
+        try:
+            res = await bot_api("getChat", {"chat_id": cid})
+            if not res.get("ok"):
+                lines.append(f"{name}: ❌ {res.get('description')}")
+                continue
+            mem = (await bot_api("getChatMember", {"chat_id": cid, "user_id": bot_id})).get("result") or {}
+            ok = mem.get("status") == "creator" or (
+                mem.get("status") == "administrator" and mem.get("can_post_messages", True)
+            )
+            lines.append(f"{name}: " + ("✅ connected" if ok else "⚠️ add the bot as admin with 'Post messages'"))
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"{name}: ❌ {exc}")
+    return lines
+
+
 async def with_retry(factory, tries: int = 2):
     for i in range(tries):
         try:
@@ -786,13 +882,18 @@ async def with_retry(factory, tries: int = 2):
 # ───────────────────────── UI builders ─────────────────────────
 
 
-def make_quality_keyboard(token: str, heights: list[int], size_map: dict, duration: int) -> dict:
-    rows, row = [], []
+def make_quality_keyboard(token: str, heights: list[int], size_map: dict, duration: int, uid: int) -> dict:
+    cap = max_height_for(uid)
+    rows, row, locked_any = [], [], False
     for h in heights:
         emoji, tag = QUALITY_STYLE.get(h, ("🎞", f"{h}p"))
         sz = size_map.get(h)
-        label = f"{emoji} {tag}" + (f" · {format_bytes(sz)}" if sz else "")
-        row.append(btn(label, f"dl|{token}|{h}", "success"))  # 🟢 green
+        size_txt = f" · {format_bytes(sz)}" if sz else ""
+        if h <= cap:
+            row.append(btn(f"{emoji} {tag}{size_txt}", f"dl|{token}|{h}", "success"))  # 🟢 green
+        else:
+            locked_any = True
+            row.append(btn(f"🔒 {tag} · Premium", f"lock|{token}|{h}"))
         if len(row) == 2:
             rows.append(row)
             row = []
@@ -800,69 +901,88 @@ def make_quality_keyboard(token: str, heights: list[int], size_map: dict, durati
         rows.append(row)
     mp3_size = int(duration * 192_000 / 8) if duration else 0
     rows.append([
-        btn("🎵 MP3 · " + (f"~{format_bytes(mp3_size)}" if mp3_size else "192k"), f"dl|{token}|mp3", "success"),  # 🟢 green
+        btn("🎧 MP3 · " + (f"~{format_bytes(mp3_size)}" if mp3_size else "192k"), f"dl|{token}|mp3", "success"),  # 🟢 green
         btn("✖ Cancel", f"cancel|{token}", "danger"),  # 🔴 red
     ])
+    if locked_any and SUPPORT_LINK:
+        rows.append([url_btn("💬 Contact Admin to Unlock", SUPPORT_LINK)])
     return {"inline_keyboard": rows}
 
 
 def settings_markup(uid: int) -> dict:
     cur = user_quality(uid)
-    opts = [
-        ("ask", "❓ Ask every time"), ("360", "📱 360p"), ("480", "📺 480p"), ("720", "🎞 720p HD"),
-        ("1080", "🔥 1080p FHD"), ("1440", "✨ 2K QHD"), ("2160", "💎 4K UHD"), ("mp3", "🎵 MP3"),
-    ]
+    cap = max_height_for(uid)
+    opts = [("ask", "❓ Ask every time")]
+    for h in TARGET_HEIGHTS:
+        emoji, tag = QUALITY_STYLE[h]
+        opts.append((str(h), f"{emoji} {tag}"))
+    opts.append(("mp3", "🎧 MP3"))
     rows, row = [], []
     for val, label in opts:
-        selected = val == cur
-        row.append(btn(("✅ " if selected else "") + label, f"set|{val}", "success" if selected else None))
+        if val.isdigit() and int(val) > cap:
+            row.append(btn(f"🔒 {label.split(' ', 1)[1]}", f"lock|{val}"))
+        else:
+            selected = val == cur
+            row.append(btn(("✅ " if selected else "") + label, f"set|{val}", "success" if selected else None))
         if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
+    if not is_premium(uid) and SUPPORT_LINK:
+        rows.append([url_btn("💬 Contact Admin to Unlock", SUPPORT_LINK)])
     return {"inline_keyboard": rows}
 
 
 def settings_text(uid: int) -> str:
     cur = user_quality(uid)
+    if cur.isdigit() and int(cur) > max_height_for(uid):
+        cur = str(max_height_for(uid))
     names = {"ask": "Ask every time", "mp3": "MP3 192k"}
     shown = names.get(cur) or quality_label(int(cur))
     return (
         "⚙️ <b>Settings</b>\n"
-        "━━━━━━━━━━━━━━━━\n"
+        f"{DIV}\n"
+        f"🏷 Plan: {plan_label(uid)}\n\n"
         "🎯 <b>Default quality</b>\n"
         "Pick one and links download automatically, no tapping needed.\n"
-        "If a video doesn't have that quality, the closest lower one is used.\n\n"
+        "If a video doesn't have it, the closest lower quality is used.\n\n"
         f"Current: <b>{shown}</b>"
     )
 
 
-def card_caption(info: dict, footer: str | None = None) -> str:
+def card_caption(info: dict, footer: str | None = None, uid: int | None = None) -> str:
     title = esc(info["title"][:180])
-    tail = footer or "📥 <b>Choose your quality</b>\n<i>Sizes shown are estimates.</i>"
+    tail = footer or "📥 <b>Select quality</b>\n<i>Sizes shown are estimates.</i>"
+    note = ""
+    if uid is not None and not is_premium(uid) and any(h > FREE_MAX_HEIGHT for h in info["heights"]):
+        note = f"\n\n🆓 <i>Free plan: up to {FREE_MAX_HEIGHT}p</i>  ·  💎 <i>higher qualities need Premium</i>"
     return (
         f"🎬 <b>{title}</b>\n\n"
         f"👤 <b>{esc(info['uploader'])}</b>\n"
         f"⏱ <b>{format_duration(info['duration'])}</b>   ·   👁 <b>{compact_num(info.get('views'))}</b>   ·   📅 <b>{format_upload_date(info.get('upload_date'))}</b>\n"
-        "━━━━━━━━━━━━━━━━\n"
-        f"{tail}"
+        f"{DIV}\n"
+        f"{tail}{note}"
     )
 
 
 def final_caption(job: dict, label: str, size: int, duration: int, part: int = 1, total: int = 1, audio: bool = False) -> str:
     head = "🎵" if audio else "🎬"
+    prefix = f"{esc(TITLE_PREFIX)} " if TITLE_PREFIX else ""
     meta = (
         f"{'🎧' if audio else '📺'} <b>{label}</b>   ·   💾 <b>{format_bytes(size)}</b>   ·   ⏱ <b>{format_duration(duration)}</b>"
     )
     if total > 1:
         meta += f"\n🧩 <b>Part {part}/{total}</b>"
-    return (
-        f"{head} <b>{esc(job['title'][:180])}</b>\n"
-        f"👤 {esc(job['uploader'])}\n"
-        "━━━━━━━━━━━━━━━━\n"
-        f"{meta}"
-    )
+    lines = [
+        f"{head} <b>{prefix}{esc(job['title'][:160])}</b>",
+        f"👤 {esc(job['uploader'])}",
+        DIV,
+        meta,
+    ]
+    if BOT_USERNAME:
+        lines += [DIV, f"📥 Downloaded by @{BOT_USERNAME}"]
+    return "\n".join(lines)
 
 
 def make_upload_progress(ref: MsgRef, label: str, icon: str = "⬆️"):
@@ -935,6 +1055,10 @@ def _download_once(url: str, mode: str, out_dir: Path, state: dict, cancel: thre
         opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac"]
         opts["merge_output_format"] = "mp4"
 
+    if USE_ARIA2 and shutil.which("aria2c"):
+        opts["external_downloader"] = {"default": "aria2c"}
+        opts["external_downloader_args"] = {"aria2c": ["-x16", "-s16", "-k1M", "--file-allocation=none"]}
+
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
 
@@ -1001,7 +1125,8 @@ HELP_TEXT = (
     "2️⃣ Tap a quality (sizes shown) or 🎵 MP3\n"
     "3️⃣ Get the file right here in chat\n\n"
     "✨ <b>Features</b>\n"
-    "• 360p → 4K UHD, MP3 192 kbps, HD video previews\n"
+    "• 🆓 Free: 360p → 720p + MP3   ·   💎 Premium: up to 4K\n"
+    "• HD video previews, MP3 192 kbps\n"
     "• /settings: set a default quality, links then download automatically\n"
     "• /history: your last downloads, resend instantly ⚡\n"
     "• Files over 1.9 GB auto-split into playable parts\n"
@@ -1011,26 +1136,77 @@ HELP_TEXT = (
 
 @app.on_message(filters.command("start") & filters.private)
 async def start_cmd(client: Client, message: Message):
-    if not is_allowed(message.from_user.id):
+    uid = message.from_user.id
+    if not is_allowed(uid):
         return await message.reply_text("🔒 This is a private bot.")
     name = esc(message.from_user.first_name or "there")
     extra = ""
-    if is_admin(message.from_user.id):
+    if is_admin(uid):
         age = cookies_age_days()
         c_status = "✅ Active" + (f" ({age:.0f}d old)" if age is not None else "") if cookies_ok() else "❌ Not set"
-        extra = f"\n\n🛠 <b>Admin</b>\n🍪 Cookies: {c_status}\n/setcookies · /clearcookies · /stats"
+        extra = f"\n\n🛠 <b>Admin</b>\n🍪 Cookies: {c_status}\n/setcookies · /clearcookies · /stats\n/premium · /unpremium · /premiums"
+
+    markup = None
+    if not is_premium(uid) and SUPPORT_LINK:
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("💬 Contact Admin to Unlock Premium", url=SUPPORT_LINK)]])
 
     await message.reply_text(
         f"👋 <b>Hey {name}!</b>\n\n"
-        "🎬 <b>YouTube Downloader — Premium</b>\n"
-        "Send me any YouTube or Shorts link and I'll fetch it in\n"
+        "🎬 <b>YouTube Downloader</b>\n"
+        "Send any YouTube or Shorts link and get it in\n"
         "<b>360p · 480p · 720p · 1080p · 2K · 4K</b> or <b>MP3</b>.\n\n"
+        f"🏷 Your plan: {plan_label(uid)}\n\n"
         "📎 Paste a link to begin.\n"
         "⚙️ /settings · 🕘 /history · 📖 /help"
         f"{extra}",
         parse_mode=enums.ParseMode.HTML,
         disable_web_page_preview=True,
+        reply_markup=markup,
     )
+
+
+@app.on_message(filters.command("premium") & filters.private)
+async def premium_cmd(client: Client, message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.reply_text("Admin only.")
+    args = message.command[1:]
+    if not args or not args[0].isdigit():
+        return await message.reply_text("Usage: <code>/premium 123456789</code> (the user's Telegram ID)", parse_mode=enums.ParseMode.HTML)
+    target = int(args[0])
+    PREMIUM.add(target)
+    state_save()
+    await message.reply_text(
+        f"💎 <code>{target}</code> is now <b>Premium</b>.\n"
+        "<i>Tip: add the ID to the PREMIUM_IDS env variable to keep it after restarts.</i>",
+        parse_mode=enums.ParseMode.HTML,
+    )
+    try:
+        await client.send_message(target, "💎 <b>Premium activated!</b>\nAll qualities up to 4K are now unlocked.", parse_mode=enums.ParseMode.HTML)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@app.on_message(filters.command("unpremium") & filters.private)
+async def unpremium_cmd(client: Client, message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.reply_text("Admin only.")
+    args = message.command[1:]
+    if not args or not args[0].isdigit():
+        return await message.reply_text("Usage: <code>/unpremium 123456789</code>", parse_mode=enums.ParseMode.HTML)
+    target = int(args[0])
+    PREMIUM.discard(target)
+    state_save()
+    note = "\n<i>This ID is also in PREMIUM_IDS env, remove it there too.</i>" if target in PREMIUM_ENV else ""
+    await message.reply_text(f"✅ <code>{target}</code> removed from Premium.{note}", parse_mode=enums.ParseMode.HTML)
+
+
+@app.on_message(filters.command("premiums") & filters.private)
+async def premiums_cmd(client: Client, message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.reply_text("Admin only.")
+    ids = sorted(PREMIUM | PREMIUM_ENV)
+    body = "\n".join(f"• <code>{i}</code>" for i in ids) if ids else "No premium users yet."
+    await message.reply_text(f"💎 <b>Premium users</b> ({len(ids)})\n{body}", parse_mode=enums.ParseMode.HTML)
 
 
 @app.on_message(filters.command("help") & filters.private)
@@ -1090,7 +1266,8 @@ async def stats_cmd(client: Client, message: Message):
         f"💽 Disk free: <b>{format_bytes(disk_free())}</b>\n"
         f"🧵 Active jobs: <b>{len(RUNNING)}</b> / {MAX_CONCURRENT_JOBS}\n"
         f"🍪 Cookies: <b>{cookie_line}</b>\n"
-        f"🧩 yt-dlp: <b>{esc(YTDLP_VERSION)}</b>",
+        f"🧩 yt-dlp: <b>{esc(YTDLP_VERSION)}</b>\n"
+        f"📦 Dump channel: <b>{'on' if DUMP_CHANNEL else 'off'}</b>  ·  📝 Log channel: <b>{'on' if LOG_CHANNEL else 'off'}</b>",
         parse_mode=enums.ParseMode.HTML,
     )
 
@@ -1243,10 +1420,16 @@ async def process_link(client: Client, message: Message, url: str):
             "size_map": info["size_map"],
             "portrait": info["portrait"],
             "owner_id": uid,
+            "user": f"{message.from_user.first_name or 'User'} ({uid})",
             "created_at": time.time(),
         }
 
-        auto_mode = pick_auto_mode(user_quality(uid), info["heights"])
+        pref = user_quality(uid)
+        if pref.isdigit():
+            pref = str(min(int(pref), max_height_for(uid)))
+        auto_mode = pick_auto_mode(pref, info["heights"])
+        if auto_mode and auto_mode.isdigit() and int(auto_mode) > max_height_for(uid):
+            auto_mode = None  # video only has locked qualities -> show the card instead
         if auto_mode:
             footer = f"⚡ <b>Auto-download</b> · {mode_label(auto_mode)}\n<i>Change anytime in /settings</i>"
             stop_kb = {"inline_keyboard": [[btn("✖ Cancel", f"stop|{token}", "danger")]]}
@@ -1258,18 +1441,18 @@ async def process_link(client: Client, message: Message, url: str):
             return await run_job(client, uid, ref, token, job, auto_mode)
 
         PENDING_JOBS[token] = job
-        kb = make_quality_keyboard(token, info["heights"], info["size_map"], info["duration"])
+        kb = make_quality_keyboard(token, info["heights"], info["size_map"], info["duration"], uid)
         if ref:
-            await safe_edit(ref, card_caption(info), kb)
+            await safe_edit(ref, card_caption(info, uid=uid), kb)
         else:
-            await send_card(message, status, card_caption(info), kb, img)
+            await send_card(message, status, card_caption(info, uid=uid), kb, img)
     finally:
         card_path.unlink(missing_ok=True)
 
 
 @app.on_message(
     filters.text & filters.private
-    & ~filters.command(["start", "help", "stats", "settings", "history", "setcookies", "clearcookies"])
+    & ~filters.command(["start", "help", "stats", "settings", "history", "setcookies", "clearcookies", "premium", "unpremium", "premiums"])
 )
 async def handle_link(client: Client, message: Message):
     if not is_allowed(message.from_user.id):
@@ -1311,7 +1494,7 @@ async def send_cached(client: Client, chat_id: int, entry: list[dict], vid: str)
             Path(cover).unlink(missing_ok=True)
 
 
-@app.on_callback_query(filters.regex(r"^(?:dl|cancel|stop|set|hs)\|"))
+@app.on_callback_query(filters.regex(r"^(?:dl|cancel|stop|set|hs|lock)\|"))
 async def handle_callback(client: Client, query):
     parts = query.data.split("|")
     action = parts[0]
@@ -1320,10 +1503,15 @@ async def handle_callback(client: Client, query):
     if not is_allowed(uid):
         return await query.answer("Private bot.", show_alert=True)
 
+    if action == "lock":
+        return await query.answer(LOCK_TEXT, show_alert=True)
+
     if action == "set":
         val = parts[1]
         if val not in QUALITY_CHOICES:
             return await query.answer("Unknown option.")
+        if val.isdigit() and int(val) > max_height_for(uid):
+            return await query.answer(LOCK_TEXT, show_alert=True)
         SETTINGS[str(uid)] = {"quality": val}
         state_save()
         await query.answer("Saved ✅")
@@ -1331,6 +1519,8 @@ async def handle_callback(client: Client, query):
 
     if action == "hs":
         vid, mode = parts[1], parts[2]
+        if mode.isdigit() and int(mode) > max_height_for(uid):
+            return await query.answer(LOCK_TEXT, show_alert=True)
         entry = FILE_CACHE.get(cache_key(vid, mode))
         if not entry:
             return await query.answer("This item expired. Send the link again.", show_alert=True)
@@ -1369,6 +1559,11 @@ async def handle_callback(client: Client, query):
         return await query.answer("This request belongs to another user.", show_alert=True)
 
     mode = parts[2]
+    if mode != "mp3":
+        if not mode.isdigit():
+            return await query.answer("Invalid option.")
+        if int(mode) > max_height_for(uid):
+            return await query.answer(LOCK_TEXT, show_alert=True)
     PENDING_JOBS.pop(token, None)
     await query.answer("Queued ✅")
     await run_job(client, uid, ref_of(query.message), token, job, mode)
@@ -1390,6 +1585,7 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
         if await send_cached(client, uid, FILE_CACHE[ck], job["vid"]):
             STATS["cache_hits"] += 1
             STATS["ok"] += 1
+            await log_event(f"⚡ <b>Cache hit</b> · {esc(job['title'][:80])} · {label}\n👤 {esc(job.get('user', str(uid)))}")
             history_add(uid, job, mode)
             state_save()
             RUNNING.pop(token, None)
@@ -1410,6 +1606,7 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
                 STATS["cancelled"] += 1
                 return await safe_edit(ref, "🛑 <b>Cancelled.</b>")
 
+            t_start = time.time()
             task_dir = TMP_ROOT / f"job_{secrets.token_hex(4)}"
             task_dir.mkdir(parents=True, exist_ok=True)
             state = {"phase": "starting", "pct": 0.0}
@@ -1437,6 +1634,7 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
                 cover_path = await cover_task if cover_task else None
 
                 cache_items: list[dict] = []
+                sent_bytes = 0
 
                 if is_mp3:
                     stop_event.set()
@@ -1457,8 +1655,11 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
                         progress=progress_cb,
                     ))
                     STATS["bytes"] += size
+                    sent_bytes += size
                     if sent and sent.audio:
                         cache_items.append({"kind": "audio", "fid": sent.audio.file_id, "caption": caption})
+                    if sent:
+                        await dump_copy(uid, sent.id)
                     out_file.unlink(missing_ok=True)
                 else:
                     if out_file.stat().st_size > MAX_PART_BYTES:
@@ -1496,6 +1697,7 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
                             progress=progress_cb,
                         ))
                         STATS["bytes"] += size
+                        sent_bytes += size
                         if sent and sent.video:
                             fid = sent.video.file_id
                             cache_items.append({"kind": "video", "fid": fid, "caption": caption})
@@ -1505,6 +1707,8 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
                                     await apply_cover(uid, sent.id, fid, caption, cover_path, width, height, part_dur)
                                 except Exception as exc:  # noqa: BLE001
                                     log.warning("HD cover skipped: %s", exc)
+                        if sent:
+                            await dump_copy(uid, sent.id)
                         part.unlink(missing_ok=True)
 
                 if job["vid"] and cache_items:
@@ -1514,6 +1718,11 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
 
                 STATS["ok"] += 1
                 await delete_ref(ref)
+                await log_event(
+                    f"✅ <b>Done</b>\n🎬 {esc(job['title'][:100])}\n"
+                    f"📺 {label}  ·  💾 {format_bytes(sent_bytes)}  ·  ⏱ {time.time() - t_start:.0f}s\n"
+                    f"👤 {esc(job.get('user', str(uid)))}\n🔗 {esc(job['url'])}"
+                )
 
             except Exception as exc:  # noqa: BLE001
                 stop_event.set()
@@ -1528,6 +1737,10 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
                 STATS["failed"] += 1
                 log.exception("Download/upload job failed")
                 err = str(exc)
+                await log_event(
+                    f"❌ <b>Failed</b> · {label}\n🎬 {esc(job['title'][:100])}\n"
+                    f"👤 {esc(job.get('user', str(uid)))}\n<code>{esc(err[:300])}</code>"
+                )
                 if isinstance(exc, StorageLow):
                     msg, needs_cookies = f"💽 Not enough server storage ({esc(err)}). Try a lower quality.", False
                 else:
@@ -1584,6 +1797,8 @@ async def main():
     log.info("Starting Pyrogram bot client…")
     await app.start()
     me = await app.get_me()
+    global BOT_USERNAME
+    BOT_USERNAME = me.username or ""
     log.info("YouTube 4K Bot (@%s) started and listening for updates. yt-dlp %s", me.username, YTDLP_VERSION)
     if not ADMINS:
         log.warning("ADMIN_IDS is empty: cookie alerts, /stats and /setcookies are disabled.")
@@ -1599,6 +1814,20 @@ async def main():
         ])
     except Exception as exc:  # noqa: BLE001
         log.warning("set_bot_commands failed: %s", exc)
+
+    ch_lines = await check_channels(me.id)
+    for ln in ch_lines:
+        log.info(ln)
+    if DUMP_CHANNEL or LOG_CHANNEL:
+        await log_event("🟢 <b>Bot started</b>\n" + "\n".join(ch_lines) + f"\n🧩 yt-dlp {esc(YTDLP_VERSION)}")
+        if any("❌" in ln or "⚠️" in ln for ln in ch_lines):
+            for uid_ in ADMINS:
+                try:
+                    await app.send_message(uid_, "⚠️ <b>Channel setup issue</b>\n" + "\n".join(ch_lines), parse_mode=enums.ParseMode.HTML)
+                except Exception:  # noqa: BLE001
+                    pass
+    if USE_ARIA2 and not shutil.which("aria2c"):
+        log.warning("USE_ARIA2 is on but aria2c is not installed; using the normal downloader.")
 
     if not cookies_ok():
         await alert_admins(
