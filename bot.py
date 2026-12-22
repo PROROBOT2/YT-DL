@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -497,8 +498,10 @@ def estimate_size_for_bucket(formats: list[dict], bucket: int) -> int | None:
     return int(total) if total > 0 else None
 
 
-def _extract_once(url: str, profile: dict | None = None) -> dict:
+def _extract_once(url: str, profile: dict | None = None, logger=None) -> dict:
     opts = base_ydl_opts(profile)
+    if logger is not None:
+        opts["logger"] = logger
     opts["format"] = "bv*+ba/b"
     opts["ignore_no_formats_error"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -508,7 +511,8 @@ def _extract_once(url: str, profile: dict | None = None) -> dict:
     formats = info.get("formats") or []
     video_fmts = [f for f in formats if (f.get("vcodec") or "none") != "none"]
     if not any((f.get("vcodec") or "none") != "none" or (f.get("acodec") or "none") != "none" for f in formats):
-        raise RuntimeError("No downloadable formats returned by YouTube")
+        kinds = ", ".join(sorted({str(f.get("ext")) for f in formats})[:4]) or "nothing"
+        raise RuntimeError(f"No downloadable formats returned by YouTube (only: {kinds})")
 
     heights = sorted({b for b in (bucket_for(short_side(f)) for f in video_fmts) if b})
     if not heights:
@@ -1271,6 +1275,60 @@ async def start_cmd(client: Client, message: Message):
     )
 
 
+class CaptureLogger:
+    """Collects yt-dlp's own warnings/errors so /diag can show the real reason."""
+
+    def __init__(self):
+        self.msgs: list[str] = []
+
+    def _add(self, m):
+        m = re.sub(r"\x1b\[[0-9;]*m", "", str(m)).strip()
+        if m and not m.startswith("[debug]") and m not in self.msgs:
+            self.msgs.append(m)
+
+    def debug(self, m):
+        pass
+
+    def info(self, m):
+        pass
+
+    def warning(self, m):
+        self._add(m)
+
+    def error(self, m):
+        self._add(m)
+
+
+def probe_youtube() -> tuple[str, bool]:
+    """Open a watch page like a browser (no cookies). Returns (text, ip_flagged)."""
+    try:
+        handlers = []
+        if PROXY_URL:
+            handlers.append(urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL}))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(
+            DIAG_TEST_URL,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with opener.open(req, timeout=12) as resp:
+            code = resp.status
+            body = resp.read(600_000).decode("utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code}", e.code in (403, 429)
+    except Exception as exc:  # noqa: BLE001
+        return f"error: {str(exc)[:60]}", False
+    if "unusual traffic" in body or "/sorry/" in body:
+        return "blocked page (unusual traffic)", True
+    m = re.search(r'"playabilityStatus":\{"status":"([A-Z_]+)"(?:,"reason":"([^"]{0,90})")?', body)
+    if m:
+        st, reason = m.group(1), m.group(2) or ""
+        return st + (f" · {reason}" if reason else ""), st != "OK"
+    return f"HTTP {code}, no player data", False
+
+
 KEY_COOKIES = ("SID", "HSID", "SSID", "APISID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO")
 
 
@@ -1331,28 +1389,39 @@ def run_diag() -> str:
     lines.append(f"🎞 ffmpeg: {'✅' if shutil.which('ffmpeg') else '❌ missing'}")
     lines.append(f"🌐 Proxy: {'on' if PROXY_URL else 'off'}")
     lines += analyze_cookies()
+    probe_text, flagged = probe_youtube()
+    lines.append(f"{'🚫' if flagged else '✅'} YouTube page (no cookies): {esc(probe_text)}")
     lines.append(DIV)
     ok_cookie = ok_plain = False
     for prof in attempt_profiles():
+        cap = CaptureLogger()
         try:
-            _extract_once(DIAG_TEST_URL, prof)
-            ok, note = True, "works"
+            _extract_once(DIAG_TEST_URL, prof, cap)
+            ok, note = True, ""
         except Exception as exc:  # noqa: BLE001
-            ok, note = False, str(exc).replace("\n", " ")[:90]
+            ok, note = False, re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).replace("\n", " ")[:110]
         if ok:
             if prof["cookies"]:
                 ok_cookie = True
             else:
                 ok_plain = True
-        lines.append(f"{'✅' if ok else '❌'} {esc(profile_name(prof))}" + ("" if ok else f"\n   <code>{esc(note)}</code>"))
+        lines.append(f"{'✅' if ok else '❌'} {esc(profile_name(prof))}")
+        if not ok:
+            lines.append(f"   <code>{esc(note)}</code>")
+            for m in cap.msgs[-2:]:
+                lines.append(f"   ↳ <i>{esc(m[:120])}</i>")
     lines.append(DIV)
     if ok_cookie:
         lines.append("🟢 <b>Healthy.</b> Downloads with your cookies work.")
     elif ok_plain:
         lines.append("🟡 <b>Cookies are bad or stale, but downloads work without them.</b> The bot falls back automatically. Re-export cookies when convenient.")
+    elif not cookies_ok():
+        lines.append("🟠 <b>No cookies file, and nothing works without it.</b> Upload cookies with /setcookies, then run /diag again.")
+    elif flagged:
+        lines.append("🔴 <b>YouTube is flagging this server's IP</b> (bot check). Cookies can't fix that. Options: run the bot from a home PC/phone, or set a residential PROXY_URL.")
     else:
-        lines.append("🔴 <b>Everything fails.</b> Most likely YouTube blocks this server's IP (or a tool above is missing). Fix: set PROXY_URL (residential proxy) or host the bot elsewhere.")
-    return "\n".join(lines)
+        lines.append("🟠 <b>The YouTube page loads, but formats are missing.</b> See the lines marked ↳ above: they show YouTube's real reason (JS challenge / PO token / sign-in).")
+    return "\n".join(lines)[:3900]
 
 
 @app.on_message(filters.command("diag") & filters.private)
