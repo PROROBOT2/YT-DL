@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import html
+import importlib.metadata
 import inspect
 import io
 import json
@@ -74,6 +75,8 @@ def _chat_id(name: str) -> int | None:
 
 DUMP_CHANNEL = _chat_id("DUMP_CHANNEL_ID")  # every finished video/MP3 is copied here automatically
 LOG_CHANNEL = _chat_id("LOG_CHANNEL_ID")  # job results, errors and alerts are posted here
+BGUTIL_HOME = Path(os.getenv("BGUTIL_HOME") or os.path.expanduser("~/bgutil-ytdlp-pot-provider/server"))
+PO_CLIENTS = ["mweb", "tv", "web_safari"]  # clients that can use a PO token from the provider
 PROXY_URL = os.getenv("PROXY_URL", "").strip()  # optional: http(s)/socks5 proxy for yt-dlp (helps when YouTube blocks the server IP)
 DIAG_TEST_URL = "https://www.youtube.com/watch?v=jNQXAC9IWQ4"
 USE_ARIA2 = os.getenv("USE_ARIA2", "").strip().lower() in ("1", "true", "yes")
@@ -438,12 +441,23 @@ def cleanup_tmp():
 # ───────────────────────── Media helpers ─────────────────────────
 
 
+def pot_ready() -> bool:
+    """True when the PO-token provider script (installed in the Docker image) is present."""
+    return (BGUTIL_HOME / "src" / "generate_once.ts").exists() or (BGUTIL_HOME / "build" / "generate_once.js").exists()
+
+
 def attempt_profiles() -> list[dict]:
     """Ways to talk to YouTube, tried in order until one works."""
+    po = pot_ready()
     profs: list[dict] = []
     if cookies_ok():
+        if po:
+            profs.append({"cookies": True, "clients": PO_CLIENTS})
         profs.append({"cookies": True, "clients": None})
-        profs.append({"cookies": True, "clients": ["web_safari", "mweb"]})
+        if not po:
+            profs.append({"cookies": True, "clients": ["web_safari", "mweb"]})
+    if po:
+        profs.append({"cookies": False, "clients": PO_CLIENTS})
     profs.append({"cookies": False, "clients": None})
     profs.append({"cookies": False, "clients": ["android_vr", "tv"]})
     return profs
@@ -467,8 +481,13 @@ def base_ydl_opts(profile: dict | None = None) -> dict:
         "concurrent_fragment_downloads": CONCURRENT_FRAGMENTS,
         "http_chunk_size": 10 * 1024 * 1024,
     }
+    ea: dict = {}
     if profile.get("clients"):
-        opts["extractor_args"] = {"youtube": {"player_client": list(profile["clients"])}}
+        ea["youtube"] = {"player_client": list(profile["clients"])}
+    if pot_ready():
+        ea["youtubepot-bgutilscript"] = {"server_home": [str(BGUTIL_HOME)]}
+    if ea:
+        opts["extractor_args"] = ea
     if profile.get("cookies", True) and cookies_ok():
         opts["cookiefile"] = str(COOKIES_PATH)
     if PROXY_URL:
@@ -1276,18 +1295,25 @@ async def start_cmd(client: Client, message: Message):
 
 
 class CaptureLogger:
-    """Collects yt-dlp's own warnings/errors so /diag can show the real reason."""
+    """Collects yt-dlp's own warnings/errors (and PO-token lines) so /diag can show the real reason."""
 
     def __init__(self):
         self.msgs: list[str] = []
+        self.pot: list[str] = []
+
+    @staticmethod
+    def _clean(m) -> str:
+        return re.sub(r"\x1b\[[0-9;]*m", "", str(m)).strip()
 
     def _add(self, m):
-        m = re.sub(r"\x1b\[[0-9;]*m", "", str(m)).strip()
+        m = self._clean(m)
         if m and not m.startswith("[debug]") and m not in self.msgs:
             self.msgs.append(m)
 
     def debug(self, m):
-        pass
+        m = self._clean(m)
+        if ("[pot" in m or "PO Token" in m) and not m.startswith("[debug]") and m not in self.pot:
+            self.pot.append(m)
 
     def info(self, m):
         pass
@@ -1387,6 +1413,12 @@ def run_diag() -> str:
     except ImportError:
         lines.append("📦 yt-dlp-ejs: ❌ missing (use yt-dlp[default] in requirements.txt)")
     lines.append(f"🎞 ffmpeg: {'✅' if shutil.which('ffmpeg') else '❌ missing'}")
+    try:
+        pv = importlib.metadata.version("bgutil-ytdlp-pot-provider")
+    except Exception:  # noqa: BLE001
+        pv = None
+    lines.append(f"🔑 PO-token plugin: {'✅ ' + pv if pv else '❌ not installed'}")
+    lines.append(f"🔑 PO-token script: {'✅ found' if pot_ready() else '❌ missing (Docker setup step failed)'}")
     lines.append(f"🌐 Proxy: {'on' if PROXY_URL else 'off'}")
     lines += analyze_cookies()
     probe_text, flagged = probe_youtube()
@@ -1410,6 +1442,8 @@ def run_diag() -> str:
             lines.append(f"   <code>{esc(note)}</code>")
             for m in cap.msgs[-2:]:
                 lines.append(f"   ↳ <i>{esc(m[:120])}</i>")
+            for m in cap.pot[-2:]:
+                lines.append(f"   🔑 <i>{esc(m[:120])}</i>")
     lines.append(DIV)
     if ok_cookie:
         lines.append("🟢 <b>Healthy.</b> Downloads with your cookies work.")
