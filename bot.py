@@ -517,12 +517,13 @@ def estimate_size_for_bucket(formats: list[dict], bucket: int) -> int | None:
     return int(total) if total > 0 else None
 
 
-def _extract_once(url: str, profile: dict | None = None, logger=None) -> dict:
+def _extract_once(url: str, profile: dict | None = None, logger=None, strict: bool = False) -> dict:
     opts = base_ydl_opts(profile)
     if logger is not None:
         opts["logger"] = logger
     opts["format"] = "bv*+ba/b"
-    opts["ignore_no_formats_error"] = True
+    if not strict:
+        opts["ignore_no_formats_error"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if info.get("is_live"):
@@ -1325,13 +1326,16 @@ class CaptureLogger:
         self._add(m)
 
 
+def _http_opener():
+    handlers = []
+    if PROXY_URL:
+        handlers.append(urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL}))
+    return urllib.request.build_opener(*handlers)
+
+
 def probe_youtube() -> tuple[str, bool]:
     """Open a watch page like a browser (no cookies). Returns (text, ip_flagged)."""
     try:
-        handlers = []
-        if PROXY_URL:
-            handlers.append(urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL}))
-        opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(
             DIAG_TEST_URL,
             headers={
@@ -1339,20 +1343,55 @@ def probe_youtube() -> tuple[str, bool]:
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with opener.open(req, timeout=12) as resp:
+        with _http_opener().open(req, timeout=12) as resp:
             code = resp.status
+            final = urllib.parse.urlparse(resp.geturl()).netloc
             body = resp.read(600_000).decode("utf-8", "ignore")
     except urllib.error.HTTPError as e:
         return f"HTTP {e.code}", e.code in (403, 429)
     except Exception as exc:  # noqa: BLE001
         return f"error: {str(exc)[:60]}", False
+    tm = re.search(r"<title>([^<]{0,70})", body)
+    title = (tm.group(1).strip() if tm else "").replace("\n", " ")
     if "unusual traffic" in body or "/sorry/" in body:
         return "blocked page (unusual traffic)", True
     m = re.search(r'"playabilityStatus":\{"status":"([A-Z_]+)"(?:,"reason":"([^"]{0,90})")?', body)
     if m:
         st, reason = m.group(1), m.group(2) or ""
         return st + (f" · {reason}" if reason else ""), st != "OK"
-    return f"HTTP {code}, no player data", False
+    return f"HTTP {code} from {final}, no player data, page title: '{title}'", False
+
+
+def probe_innertube() -> str:
+    """Ask YouTube's player API directly (no yt-dlp) and report its verdict."""
+    payload = json.dumps({
+        "context": {"client": {
+            "clientName": "ANDROID_VR", "clientVersion": "1.60.19", "deviceMake": "Oculus", "deviceModel": "Quest 3",
+            "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US",
+        }},
+        "videoId": "jNQXAC9IWQ4", "contentCheckOk": True, "racyCheckOk": True,
+    }).encode()
+    try:
+        req = urllib.request.Request(
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                "X-YouTube-Client-Name": "28",
+                "X-YouTube-Client-Version": "1.60.19",
+            },
+        )
+        with _http_opener().open(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code}"
+    except Exception as exc:  # noqa: BLE001
+        return f"error: {str(exc)[:70]}"
+    ps = data.get("playabilityStatus") or {}
+    n = len((data.get("streamingData") or {}).get("adaptiveFormats") or [])
+    reason = (ps.get("reason") or "")[:90]
+    return f"{ps.get('status', '?')}" + (f" · {reason}" if reason else "") + f" · formats: {n}"
 
 
 KEY_COOKIES = ("SID", "HSID", "SSID", "APISID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO")
@@ -1423,15 +1462,16 @@ def run_diag() -> str:
     lines += analyze_cookies()
     probe_text, flagged = probe_youtube()
     lines.append(f"{'🚫' if flagged else '✅'} YouTube page (no cookies): {esc(probe_text)}")
+    lines.append(f"🛰 YouTube API (android_vr): {esc(probe_innertube())}")
     lines.append(DIV)
     ok_cookie = ok_plain = False
     for prof in attempt_profiles():
         cap = CaptureLogger()
         try:
-            _extract_once(DIAG_TEST_URL, prof, cap)
+            _extract_once(DIAG_TEST_URL, prof, cap, strict=True)
             ok, note = True, ""
         except Exception as exc:  # noqa: BLE001
-            ok, note = False, re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).replace("\n", " ")[:110]
+            ok, note = False, re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).replace("\n", " ")[:170]
         if ok:
             if prof["cookies"]:
                 ok_cookie = True
@@ -1440,8 +1480,10 @@ def run_diag() -> str:
         lines.append(f"{'✅' if ok else '❌'} {esc(profile_name(prof))}")
         if not ok:
             lines.append(f"   <code>{esc(note)}</code>")
-            for m in cap.msgs[-2:]:
-                lines.append(f"   ↳ <i>{esc(m[:120])}</i>")
+            generic = ("No video formats found", "Requested format is not available")
+            shown = [m for m in cap.msgs if not any(g in m for g in generic)][:3]
+            for m in shown:
+                lines.append(f"   ↳ <i>{esc(m[:140])}</i>")
             for m in cap.pot[-2:]:
                 lines.append(f"   🔑 <i>{esc(m[:120])}</i>")
     lines.append(DIV)
