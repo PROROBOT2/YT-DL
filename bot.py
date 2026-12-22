@@ -73,6 +73,8 @@ def _chat_id(name: str) -> int | None:
 
 DUMP_CHANNEL = _chat_id("DUMP_CHANNEL_ID")  # every finished video/MP3 is copied here automatically
 LOG_CHANNEL = _chat_id("LOG_CHANNEL_ID")  # job results, errors and alerts are posted here
+PROXY_URL = os.getenv("PROXY_URL", "").strip()  # optional: http(s)/socks5 proxy for yt-dlp (helps when YouTube blocks the server IP)
+DIAG_TEST_URL = "https://www.youtube.com/watch?v=jNQXAC9IWQ4"
 USE_ARIA2 = os.getenv("USE_ARIA2", "").strip().lower() in ("1", "true", "yes")
 ADMINS = _id_set("ADMIN_IDS")
 PREMIUM_ENV = _id_set("PREMIUM_IDS")  # permanent premium users (extra ones can be added with /premium)
@@ -95,14 +97,18 @@ if not BOT_TOKEN or not API_ID_RAW.isdigit() or not API_HASH:
 API_ID = int(API_ID_RAW)
 TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
-# Optional: persistent cookies via env (Render wipes /tmp on every restart/redeploy).
-_b64 = os.getenv("COOKIES_B64", "").strip()
-if _b64 and not COOKIES_PATH.exists():
+def load_cookies_env() -> bool:
+    """Last-resort cookie source: base64 of cookies.txt in the COOKIES_B64 env variable."""
+    b64 = os.getenv("COOKIES_B64", "").strip()
+    if not b64 or COOKIES_PATH.exists():
+        return False
     try:
         COOKIES_PATH.parent.mkdir(parents=True, exist_ok=True)
-        COOKIES_PATH.write_bytes(base64.b64decode(_b64))
-    except Exception as _e:  # noqa: BLE001
-        log.warning("Could not load COOKIES_B64: %s", _e)
+        COOKIES_PATH.write_bytes(base64.b64decode(b64))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not load COOKIES_B64: %s", exc)
+        return False
 
 YT_URL_RE = re.compile(
     r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?[^\s]*v=|shorts/|live/|embed/)|youtu\.be/)[A-Za-z0-9_-]{6,}[^\s]*",
@@ -322,7 +328,7 @@ def friendly_error(err: str) -> tuple[str, bool]:
         (("video unavailable", "this video is unavailable", "has been removed", "no longer available", "does not exist", "account associated"), "🚫 This video is unavailable or has been removed.", False),
         (("premieres in", "live event will begin", "will begin in"), "⏳ This is an upcoming premiere/live. Try again after it starts.", False),
         (("live stream",), "📡 Live streams aren't supported. Try after the stream ends.", False),
-        (("requested format", "no downloadable formats"), "🎞 YouTube returned no downloadable formats. Cookies may be stale.", True),
+        (("requested format", "no downloadable formats"), "🎞 YouTube returned no downloadable formats (blocked server IP, stale cookies or missing JS runtime). Admin: run /diag.", True),
         (("no space left",), "💽 Server storage is full. Try a lower quality.", False),
         (("timed out", "timeout", "temporary failure", "connection reset", "connection aborted"), "📡 Network hiccup. Please try again in a moment.", False),
     ]
@@ -345,12 +351,21 @@ async def alert_admins(text: str, key: str, cooldown: int = 1800):
             log.warning("Admin alert to %s failed: %s", uid, exc)
 
 
-COOKIE_ALERT_TEXT = (
-    "🍪 <b>Cookies need attention</b>\n"
-    "YouTube is blocking requests (expired or missing cookies).\n\n"
-    "1️⃣ Export fresh <code>cookies.txt</code> (incognito login → export → close window)\n"
-    "2️⃣ Send /setcookies and upload the file"
-)
+def cookie_alert_text(err: str = "") -> str:
+    head = (
+        "YouTube is blocking requests. The cookies file is <b>missing</b> (server restarted)."
+        if not cookies_ok()
+        else "YouTube is blocking requests, even after trying with and without cookies."
+    )
+    tail = f"\n\n<code>{esc(err[:180])}</code>" if err else ""
+    return (
+        "🍪 <b>YouTube blocked a request</b>\n"
+        f"{head}\n\n"
+        "1️⃣ Run /diag to see exactly what fails\n"
+        "2️⃣ If cookies are the problem: incognito login, open <code>youtube.com/robots.txt</code>, export cookies.txt, close the window, then /setcookies\n"
+        "3️⃣ If /diag says the IP is blocked: set a PROXY_URL or move the bot to another host"
+        f"{tail}"
+    )
 
 
 # ───────────────────────── State (cache / history / settings) ─────────────────────────
@@ -422,7 +437,23 @@ def cleanup_tmp():
 # ───────────────────────── Media helpers ─────────────────────────
 
 
-def base_ydl_opts(fallback: bool = False) -> dict:
+def attempt_profiles() -> list[dict]:
+    """Ways to talk to YouTube, tried in order until one works."""
+    profs: list[dict] = []
+    if cookies_ok():
+        profs.append({"cookies": True, "clients": None})
+        profs.append({"cookies": True, "clients": ["web_safari", "mweb"]})
+    profs.append({"cookies": False, "clients": None})
+    profs.append({"cookies": False, "clients": ["android_vr", "tv"]})
+    return profs
+
+
+def profile_name(p: dict) -> str:
+    return ("cookies" if p.get("cookies") else "no cookies") + " + " + ("/".join(p["clients"]) if p.get("clients") else "default clients")
+
+
+def base_ydl_opts(profile: dict | None = None) -> dict:
+    profile = profile or {"cookies": True, "clients": None}
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -435,10 +466,12 @@ def base_ydl_opts(fallback: bool = False) -> dict:
         "concurrent_fragment_downloads": CONCURRENT_FRAGMENTS,
         "http_chunk_size": 10 * 1024 * 1024,
     }
-    if fallback:
-        opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "mweb"]}}
-    if cookies_ok():
+    if profile.get("clients"):
+        opts["extractor_args"] = {"youtube": {"player_client": list(profile["clients"])}}
+    if profile.get("cookies", True) and cookies_ok():
         opts["cookiefile"] = str(COOKIES_PATH)
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
     return opts
 
 
@@ -464,8 +497,8 @@ def estimate_size_for_bucket(formats: list[dict], bucket: int) -> int | None:
     return int(total) if total > 0 else None
 
 
-def _extract_once(url: str, fallback: bool) -> dict:
-    opts = base_ydl_opts(fallback)
+def _extract_once(url: str, profile: dict | None = None) -> dict:
+    opts = base_ydl_opts(profile)
     opts["format"] = "bv*+ba/b"
     opts["ignore_no_formats_error"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -500,13 +533,21 @@ def _extract_once(url: str, fallback: bool) -> dict:
 
 
 def extract_video_info(url: str) -> dict:
-    try:
-        return _extract_once(url, False)
-    except Exception as exc:  # noqa: BLE001
-        if any(k in str(exc).lower() for k in NO_RETRY_MARKERS) or "live stream" in str(exc).lower():
-            raise
-        log.warning("Info extraction failed, retrying with fallback client: %s", exc)
-        return _extract_once(url, True)
+    last: Exception | None = None
+    for prof in attempt_profiles():
+        try:
+            info = _extract_once(url, prof)
+            info["profile"] = prof
+            if last is not None:
+                log.info("Info OK after fallback: %s", profile_name(prof))
+            return info
+        except Exception as exc:  # noqa: BLE001
+            low = str(exc).lower()
+            if any(k in low for k in NO_RETRY_MARKERS) or "live stream" in low:
+                raise
+            last = exc
+            log.warning("Info failed (%s): %s", profile_name(prof), str(exc)[:160])
+    raise last  # type: ignore[misc]
 
 
 def fetch_preview(url: str, vid: str, dest: str) -> dict | None:
@@ -537,7 +578,7 @@ def warmup_ytdlp():
     """Run one throwaway extraction at boot so the first real link isn't slow (JS solver + caches get warm)."""
     t0 = time.time()
     try:
-        _extract_once("https://www.youtube.com/watch?v=jNQXAC9IWQ4", False)
+        _extract_once(DIAG_TEST_URL, None)
         log.info("yt-dlp warm-up done in %.1fs", time.time() - t0)
     except Exception as exc:  # noqa: BLE001
         log.info("yt-dlp warm-up skipped: %s", str(exc)[:120])
@@ -687,8 +728,12 @@ async def bot_api(method: str, data: dict | None = None, files: dict | None = No
         form = aiohttp.FormData()
         for k, v in (data or {}).items():
             form.add_field(k, v if isinstance(v, str) else json.dumps(v))
-        for name, path in files.items():
-            form.add_field(name, Path(path).read_bytes(), filename=f"{name}.jpg", content_type="image/jpeg")
+        for name, spec in files.items():
+            if isinstance(spec, tuple):
+                path, fname, ctype = spec
+            else:
+                path, fname, ctype = spec, f"{name}.jpg", "image/jpeg"
+            form.add_field(name, Path(path).read_bytes(), filename=fname, content_type=ctype)
         async with _http.post(url, data=form) as r:
             return await r.json()
     async with _http.post(url, json=data or {}) as r:
@@ -842,6 +887,61 @@ async def dump_copy(from_chat: int, message_id: int):
             log.warning("Dump copy failed: %s", res.get("description"))
     except Exception as exc:  # noqa: BLE001
         log.warning("Dump copy error: %s", exc)
+
+
+async def backup_cookies() -> bool:
+    """Save cookies.txt into the (private!) log channel and pin it, so it survives server restarts."""
+    if not LOG_CHANNEL or not cookies_ok():
+        return False
+    try:
+        res = await bot_api(
+            "sendDocument",
+            {"chat_id": LOG_CHANNEL, "caption": "🍪 #cookies backup (keep this channel private)", "disable_notification": True},
+            files={"document": (str(COOKIES_PATH), "cookies.txt", "text/plain")},
+        )
+        if not res.get("ok"):
+            log.warning("Cookies backup failed: %s", res.get("description"))
+            return False
+        pin = await bot_api(
+            "pinChatMessage",
+            {"chat_id": LOG_CHANNEL, "message_id": res["result"]["message_id"], "disable_notification": True},
+        )
+        if not pin.get("ok"):
+            log.warning("Could not pin the cookies backup (give the bot 'Edit messages' admin right): %s", pin.get("description"))
+            return False
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Cookies backup error: %s", exc)
+        return False
+
+
+async def restore_cookies_from_pin() -> bool:
+    """On startup: if a newer cookies backup is pinned in the log channel, download it."""
+    if not LOG_CHANNEL:
+        return False
+    try:
+        res = await bot_api("getChat", {"chat_id": LOG_CHANNEL})
+        pm = (res.get("result") or {}).get("pinned_message") or {}
+        doc = pm.get("document")
+        if not doc or "#cookies" not in (pm.get("caption") or ""):
+            return False
+        if cookies_ok() and COOKIES_PATH.stat().st_mtime >= pm.get("date", 0):
+            return False
+        f = await bot_api("getFile", {"file_id": doc["file_id"]})
+        fp = (f.get("result") or {}).get("file_path")
+        if not fp:
+            return False
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as sess:
+            async with sess.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fp}") as r:
+                data = await r.read()
+        if b"youtube.com" not in data and b"google.com" not in data:
+            return False
+        COOKIES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        COOKIES_PATH.write_bytes(data)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Cookies restore error: %s", exc)
+        return False
 
 
 async def check_channels(bot_id: int) -> list[str]:
@@ -1017,7 +1117,7 @@ def video_format(h: int, portrait: bool) -> str:
     return f"bv*[{dim}<={cap}]+ba/b[{dim}<={cap}]/bv*+ba/b"
 
 
-def _download_once(url: str, mode: str, out_dir: Path, state: dict, cancel: threading.Event, portrait: bool, fallback: bool) -> Path:
+def _download_once(url: str, mode: str, out_dir: Path, state: dict, cancel: threading.Event, portrait: bool, profile: dict | None = None) -> Path:
     def hook(d):
         if cancel.is_set():
             raise JobCancelled()
@@ -1040,7 +1140,7 @@ def _download_once(url: str, mode: str, out_dir: Path, state: dict, cancel: thre
         elif d.get("status") == "finished":
             state.update({"phase": "merging", "pct": 100.0})
 
-    opts = base_ydl_opts(fallback)
+    opts = base_ydl_opts(profile)
     opts["outtmpl"] = str(out_dir / "%(title).70s.%(ext)s")
     opts["progress_hooks"] = [hook]
 
@@ -1071,15 +1171,21 @@ def _download_once(url: str, mode: str, out_dir: Path, state: dict, cancel: thre
     return max(files, key=lambda p: p.stat().st_size)
 
 
-def run_ytdlp_download(url: str, mode: str, out_dir: Path, state: dict, cancel: threading.Event, portrait: bool) -> Path:
-    try:
-        return _download_once(url, mode, out_dir, state, cancel, portrait, False)
-    except Exception as exc:  # noqa: BLE001
-        if cancel.is_set() or any(k in str(exc).lower() for k in NO_RETRY_MARKERS):
-            raise
-        log.warning("Download failed, retrying with fallback client: %s", exc)
-        state.update({"phase": "starting", "pct": 0.0})
-        return _download_once(url, mode, out_dir, state, cancel, portrait, True)
+def run_ytdlp_download(url: str, mode: str, out_dir: Path, state: dict, cancel: threading.Event, portrait: bool, start_profile: dict | None = None) -> Path:
+    profiles = attempt_profiles()
+    if start_profile is not None:
+        profiles = [start_profile] + [p for p in profiles if p != start_profile]
+    last: Exception | None = None
+    for prof in profiles:
+        try:
+            return _download_once(url, mode, out_dir, state, cancel, portrait, prof)
+        except Exception as exc:  # noqa: BLE001
+            if cancel.is_set() or any(k in str(exc).lower() for k in NO_RETRY_MARKERS):
+                raise
+            last = exc
+            log.warning("Download failed (%s): %s", profile_name(prof), str(exc)[:160])
+            state.update({"phase": "starting", "pct": 0.0})
+    raise last  # type: ignore[misc]
 
 
 async def progress_updater(ref: MsgRef, state: dict, stop_event: asyncio.Event, title: str, label: str, stop_kb):
@@ -1144,7 +1250,7 @@ async def start_cmd(client: Client, message: Message):
     if is_admin(uid):
         age = cookies_age_days()
         c_status = "✅ Active" + (f" ({age:.0f}d old)" if age is not None else "") if cookies_ok() else "❌ Not set"
-        extra = f"\n\n🛠 <b>Admin</b>\n🍪 Cookies: {c_status}\n/setcookies · /clearcookies · /stats\n/premium · /unpremium · /premiums"
+        extra = f"\n\n🛠 <b>Admin</b>\n🍪 Cookies: {c_status}\n/setcookies · /clearcookies · /stats · /diag\n/premium · /unpremium · /premiums"
 
     markup = None
     if not is_premium(uid) and SUPPORT_LINK:
@@ -1163,6 +1269,102 @@ async def start_cmd(client: Client, message: Message):
         disable_web_page_preview=True,
         reply_markup=markup,
     )
+
+
+KEY_COOKIES = ("SID", "HSID", "SSID", "APISID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO")
+
+
+def analyze_cookies() -> list[str]:
+    if not cookies_ok():
+        return ["🍪 Cookies: ❌ no file (bot tries without cookies)"]
+    found: dict[str, int] = {}
+    total = 0
+    now = time.time()
+    for ln in COOKIES_PATH.read_text(errors="ignore").splitlines():
+        if not ln.strip():
+            continue
+        if ln.startswith("#HttpOnly_"):
+            ln = ln[len("#HttpOnly_"):]
+        elif ln.startswith("#"):
+            continue
+        parts = ln.split("\t")
+        if len(parts) < 7 or ("youtube.com" not in parts[0] and "google.com" not in parts[0]):
+            continue
+        total += 1
+        if parts[5] in KEY_COOKIES:
+            try:
+                found[parts[5]] = int(float(parts[4]))
+            except ValueError:
+                found[parts[5]] = 0
+    age = cookies_age_days() or 0
+    out = [f"🍪 Cookies: {total} entries · saved {age:.1f}d ago"]
+    missing = [k for k in ("SID", "__Secure-3PSID", "SAPISID", "LOGIN_INFO") if k not in found]
+    if missing:
+        out.append(f"   ❌ Not a logged-in export (missing {', '.join(missing)})")
+    else:
+        out.append("   ✅ Login cookies present")
+    expired = [k for k, e in found.items() if e and e < now]
+    if expired:
+        out.append(f"   ❌ Already expired: {', '.join(expired)}")
+    live = [e for e in found.values() if e > now]
+    if live:
+        out.append(f"   ⏳ Soonest expiry in {(min(live) - now) / 86400:.0f} days")
+    return out
+
+
+def run_diag() -> str:
+    lines = ["🔬 <b>Diagnostics</b>", DIV, f"🧩 yt-dlp {esc(YTDLP_VERSION)}"]
+    deno = shutil.which("deno")
+    if deno:
+        try:
+            ver = subprocess.check_output([deno, "--version"], timeout=10).decode().splitlines()[0]
+        except Exception:  # noqa: BLE001
+            ver = "found"
+        lines.append(f"🦕 Deno: ✅ {esc(ver)}")
+    else:
+        lines.append("🦕 Deno: ❌ missing (YouTube formats will fail)")
+    try:
+        import yt_dlp_ejs  # noqa: F401
+        lines.append("📦 yt-dlp-ejs: ✅ installed")
+    except ImportError:
+        lines.append("📦 yt-dlp-ejs: ❌ missing (use yt-dlp[default] in requirements.txt)")
+    lines.append(f"🎞 ffmpeg: {'✅' if shutil.which('ffmpeg') else '❌ missing'}")
+    lines.append(f"🌐 Proxy: {'on' if PROXY_URL else 'off'}")
+    lines += analyze_cookies()
+    lines.append(DIV)
+    ok_cookie = ok_plain = False
+    for prof in attempt_profiles():
+        try:
+            _extract_once(DIAG_TEST_URL, prof)
+            ok, note = True, "works"
+        except Exception as exc:  # noqa: BLE001
+            ok, note = False, str(exc).replace("\n", " ")[:90]
+        if ok:
+            if prof["cookies"]:
+                ok_cookie = True
+            else:
+                ok_plain = True
+        lines.append(f"{'✅' if ok else '❌'} {esc(profile_name(prof))}" + ("" if ok else f"\n   <code>{esc(note)}</code>"))
+    lines.append(DIV)
+    if ok_cookie:
+        lines.append("🟢 <b>Healthy.</b> Downloads with your cookies work.")
+    elif ok_plain:
+        lines.append("🟡 <b>Cookies are bad or stale, but downloads work without them.</b> The bot falls back automatically. Re-export cookies when convenient.")
+    else:
+        lines.append("🔴 <b>Everything fails.</b> Most likely YouTube blocks this server's IP (or a tool above is missing). Fix: set PROXY_URL (residential proxy) or host the bot elsewhere.")
+    return "\n".join(lines)
+
+
+@app.on_message(filters.command("diag") & filters.private)
+async def diag_cmd(client: Client, message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.reply_text("Admin only.")
+    status = await message.reply_text("🔬 <b>Running diagnostics…</b>\nThis can take up to a minute.", parse_mode=enums.ParseMode.HTML)
+    try:
+        report = await asyncio.to_thread(run_diag)
+    except Exception as exc:  # noqa: BLE001
+        report = f"❌ Diagnostics failed: <code>{esc(str(exc)[:200])}</code>"
+    await safe_edit(status, report)
 
 
 @app.on_message(filters.command("premium") & filters.private)
@@ -1290,7 +1492,12 @@ async def clearcookies_cmd(client: Client, message: Message):
         return await message.reply_text("Admin only.")
     WAITING_COOKIES.discard(message.from_user.id)
     COOKIES_PATH.unlink(missing_ok=True)
-    await message.reply_text("✅ Cookies removed.")
+    if LOG_CHANNEL:
+        try:
+            await bot_api("unpinAllChatMessages", {"chat_id": LOG_CHANNEL})
+        except Exception:  # noqa: BLE001
+            pass
+    await message.reply_text("✅ Cookies removed (and the pinned backup, if any).")
 
 
 @app.on_message(filters.document & filters.private)
@@ -1319,8 +1526,14 @@ async def cookies_upload(client: Client, message: Message):
     tmp_path.replace(COOKIES_PATH)
     count = sum(1 for ln in content.splitlines() if ln.strip() and not ln.startswith("#"))
     LAST_ALERT.pop("cookies", None)
+    backed = await backup_cookies()
+    backup_line = (
+        "☁️ Backup pinned in the log channel (restored automatically after restarts)."
+        if backed
+        else "ℹ️ Set LOG_CHANNEL_ID (bot = admin with 'Edit messages') to keep cookies after restarts."
+    )
     await message.reply_text(
-        f"✅ <b>Cookies saved</b> · {count} entries\nNew downloads will use them immediately.",
+        f"✅ <b>Cookies saved</b> · {count} entries\nNew downloads will use them immediately.\n{backup_line}",
         parse_mode=enums.ParseMode.HTML,
     )
 
@@ -1386,7 +1599,7 @@ async def process_link(client: Client, message: Message, url: str):
             tail = ""
             if needs_cookies:
                 tail = "\n<i>Admin has been notified.</i>" if not is_admin(uid) else "\n<i>Use /setcookies to upload fresh cookies.</i>"
-                await alert_admins(COOKIE_ALERT_TEXT, "cookies")
+                await alert_admins(cookie_alert_text(err), "cookies")
             if msg.startswith("⚠️"):
                 tail += f"\n<code>{esc(err[:200])}</code>"
             await asyncio.gather(prev_task, return_exceptions=True)
@@ -1419,6 +1632,7 @@ async def process_link(client: Client, message: Message, url: str):
             "thumbnail": info["thumbnail"],
             "size_map": info["size_map"],
             "portrait": info["portrait"],
+            "profile": info.get("profile"),
             "owner_id": uid,
             "user": f"{message.from_user.first_name or 'User'} ({uid})",
             "created_at": time.time(),
@@ -1452,7 +1666,7 @@ async def process_link(client: Client, message: Message, url: str):
 
 @app.on_message(
     filters.text & filters.private
-    & ~filters.command(["start", "help", "stats", "settings", "history", "setcookies", "clearcookies", "premium", "unpremium", "premiums"])
+    & ~filters.command(["start", "help", "stats", "settings", "history", "setcookies", "clearcookies", "premium", "unpremium", "premiums", "diag"])
 )
 async def handle_link(client: Client, message: Message):
     if not is_allowed(message.from_user.id):
@@ -1622,7 +1836,7 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
 
                 # Download the file while the thumbnails are prepared in parallel
                 dl_task = asyncio.create_task(
-                    asyncio.to_thread(run_ytdlp_download, job["url"], mode, task_dir, state, cancel, job["portrait"])
+                    asyncio.to_thread(run_ytdlp_download, job["url"], mode, task_dir, state, cancel, job["portrait"], job.get("profile"))
                 )
                 thumb_task = asyncio.create_task(asyncio.to_thread(download_thumbnail, job["vid"], job.get("thumbnail"), task_dir))
                 cover_task = (
@@ -1748,7 +1962,7 @@ async def run_job(client: Client, uid: int, ref: MsgRef, token: str, job: dict, 
                 tail = ""
                 if needs_cookies:
                     tail = "\n<i>Admin has been notified.</i>" if not is_admin(uid) else "\n<i>Use /setcookies to upload fresh cookies.</i>"
-                    await alert_admins(COOKIE_ALERT_TEXT, "cookies")
+                    await alert_admins(cookie_alert_text(err), "cookies")
                 if msg.startswith("⚠️"):
                     tail += f"\n<code>{esc(err[:200])}</code>"
                 await safe_edit(ref, f"❌ <b>Download failed</b>\n{msg}{tail}")
@@ -1815,7 +2029,16 @@ async def main():
     except Exception as exc:  # noqa: BLE001
         log.warning("set_bot_commands failed: %s", exc)
 
+    restored = await restore_cookies_from_pin()
+    from_env = False if restored else load_cookies_env()
+    if restored:
+        log.info("Cookies restored from the pinned backup in the log channel.")
+    elif from_env:
+        log.info("Cookies loaded from COOKIES_B64.")
+
     ch_lines = await check_channels(me.id)
+    if restored:
+        ch_lines.append("🍪 Cookies restored from backup")
     for ln in ch_lines:
         log.info(ln)
     if DUMP_CHANNEL or LOG_CHANNEL:
